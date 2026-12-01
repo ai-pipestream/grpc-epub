@@ -456,6 +456,7 @@ impl DocumentFold {
                     value: identifier.value.clone(),
                     scope: None,
                     id: non_empty(&identifier.id),
+                    scheme: identifier_scheme(&identifier.scheme),
                 })
                 .collect(),
             creators: creators(info),
@@ -916,6 +917,16 @@ fn unique_identifier_id(info: &pb::EpubInfo) -> Option<String> {
 
 /// `Some` of a non-empty string, `None` for an empty one: the book did not
 /// say.
+fn identifier_scheme(raw: &str) -> Option<i32> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "doi" => Some(doc::IdentifierScheme::Doi as i32),
+        "pmid" => Some(doc::IdentifierScheme::Pmid as i32),
+        "issn" => Some(doc::IdentifierScheme::Issn as i32),
+        "publisher-id" => Some(doc::IdentifierScheme::PublisherId as i32),
+        _ => None,
+    }
+}
+
 fn non_empty(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
@@ -1292,6 +1303,7 @@ mod tests {
                 value: "urn:isbn:9780000000000".to_owned(),
                 scope: None,
                 id: Some("bookid".to_owned()),
+                scheme: None,
             }]
         );
         assert_eq!(
@@ -1976,15 +1988,20 @@ mod tests {
                     value: "urn:isbn:9780000000000".to_owned(),
                     scope: None,
                     id: Some("bookid".to_owned()),
+                    scheme: None,
                 },
                 doc::Identifier {
                     kind: String::new(),
                     value: "urn:uuid:0000 0000".to_owned(),
                     scope: None,
                     id: None,
+                    scheme: None,
                 },
             ]
         );
+        assert_eq!(identifier_scheme("DOI"), Some(doc::IdentifierScheme::Doi as i32));
+        assert_eq!(identifier_scheme("issn"), Some(doc::IdentifierScheme::Issn as i32));
+        assert_eq!(identifier_scheme("ISBN"), None);
         assert_eq!(
             meta.extra,
             HashMap::new(),

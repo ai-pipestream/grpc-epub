@@ -161,6 +161,10 @@ pub struct Document {
     /// beyond the upstream dialect.
     #[prost(message, repeated, tag="32")]
     pub generation_traces: ::prost::alloc::vec::Vec<GenerationTrace>,
+    /// Time-aligned audio/video transcript tracks (schema 1.12; fields 16..32
+    /// are pipestream extensions).
+    #[prost(message, repeated, tag="33")]
+    pub tracks: ::prost::alloc::vec::Vec<TrackItem>,
 }
 /// CollectorWarning is one warning a collector raised while reading the
 /// document.
@@ -423,10 +427,9 @@ pub struct FineRef {
 }
 /// TrackSource identifies a cue in a media track (audio, video, subtitles).
 ///
-/// The Pydantic model carries a `kind: Literal\["track"\]` discriminator field.
-/// On the wire, that role is played by the parent `SourceType` oneof tag:
-/// selecting `track` already identifies the variant. We deliberately omit a
-/// redundant `kind` string field here.
+/// `end_time == start_time` represents a documented instant; `end_time < start_time`
+/// is invalid. The Pydantic model carries a `kind: Literal\["track"\]` discriminator
+/// field; on the wire that role is played by the parent `SourceType` oneof tag.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TrackSource {
     #[prost(double, tag="1")]
@@ -781,7 +784,8 @@ pub struct TextItemBase {
     #[prost(message, repeated, tag="14")]
     pub spans: ::prost::alloc::vec::Vec<InlineSpan>,
     /// Admonition kind for callout blocks (info, warning, note, tip), when the
-    /// source marks one (extension beyond the upstream dialect).
+    /// source marks one (extension beyond the upstream dialect). Raw fallback;
+    /// prefer admonition_kind_enum when set.
     #[prost(string, optional, tag="15")]
     pub admonition_kind: ::core::option::Option<::prost::alloc::string::String>,
     /// Raw label fallback for forward-compatibility with newer label vocabularies.
@@ -834,6 +838,10 @@ pub struct TextItemBase {
     /// footer text that repeats on every page of that style.
     #[prost(string, optional, tag="27")]
     pub page_style_name: ::core::option::Option<::prost::alloc::string::String>,
+    /// Typed admonition kind for callout blocks when known; unset when unknown
+    /// (admonition_kind holds the raw spelling).
+    #[prost(enumeration="AdmonitionKind", optional, tag="28")]
+    pub admonition_kind_enum: ::core::option::Option<i32>,
 }
 /// A markup attribute's decoded value and source spelling. Presence distinguishes
 /// a bare attribute from an explicitly empty value without inventing source bytes.
@@ -1070,6 +1078,9 @@ pub struct Size {
 /// DescriptionAnnotation is a text description annotation on a picture or table.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct DescriptionAnnotation {
+    /// Deprecated: the enclosing PictureAnnotation/TableAnnotation oneof types this
+    /// arm; reserve field 1 on the next breaking pass.
+    #[deprecated]
     #[prost(string, tag="1")]
     pub kind: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
@@ -1101,6 +1112,9 @@ pub struct PictureClassificationClass {
 /// PictureClassificationData contains classification results for a picture.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PictureClassificationData {
+    /// Deprecated: the enclosing PictureAnnotation/TableAnnotation oneof types this
+    /// arm; reserve field 1 on the next breaking pass.
+    #[deprecated]
     #[prost(string, tag="1")]
     pub kind: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
@@ -1111,6 +1125,9 @@ pub struct PictureClassificationData {
 /// PictureMoleculeData contains chemical structure information for a picture.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PictureMoleculeData {
+    /// Deprecated: the enclosing PictureAnnotation oneof types this arm; reserve
+    /// field 1 on the next breaking pass.
+    #[deprecated]
     #[prost(string, tag="1")]
     pub kind: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
@@ -1127,6 +1144,9 @@ pub struct PictureMoleculeData {
 /// PictureTabularChartData contains tabular chart data extracted from a picture.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PictureTabularChartData {
+    /// Deprecated: the enclosing PictureAnnotation oneof types this arm; reserve
+    /// field 1 on the next breaking pass.
+    #[deprecated]
     #[prost(string, tag="1")]
     pub kind: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
@@ -1146,6 +1166,9 @@ pub struct ChartLine {
 /// PictureLineChartData contains line chart data extracted from a picture.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PictureLineChartData {
+    /// Deprecated: the enclosing PictureAnnotation oneof types this arm; reserve
+    /// field 1 on the next breaking pass.
+    #[deprecated]
     #[prost(string, tag="1")]
     pub kind: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
@@ -1168,6 +1191,9 @@ pub struct ChartBar {
 /// PictureBarChartData contains bar chart data extracted from a picture.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PictureBarChartData {
+    /// Deprecated: the enclosing PictureAnnotation oneof types this arm; reserve
+    /// field 1 on the next breaking pass.
+    #[deprecated]
     #[prost(string, tag="1")]
     pub kind: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
@@ -1196,6 +1222,9 @@ pub struct ChartStackedBar {
 /// PictureStackedBarChartData contains stacked bar chart data.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PictureStackedBarChartData {
+    /// Deprecated: the enclosing PictureAnnotation oneof types this arm; reserve
+    /// field 1 on the next breaking pass.
+    #[deprecated]
     #[prost(string, tag="1")]
     pub kind: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
@@ -1218,6 +1247,9 @@ pub struct ChartSlice {
 /// PicturePieChartData contains pie chart data extracted from a picture.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PicturePieChartData {
+    /// Deprecated: the enclosing PictureAnnotation oneof types this arm; reserve
+    /// field 1 on the next breaking pass.
+    #[deprecated]
     #[prost(string, tag="1")]
     pub kind: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
@@ -1243,6 +1275,9 @@ pub struct ChartPoint {
 /// PictureScatterChartData contains scatter chart data extracted from a picture.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PictureScatterChartData {
+    /// Deprecated: the enclosing PictureAnnotation oneof types this arm; reserve
+    /// field 1 on the next breaking pass.
+    #[deprecated]
     #[prost(string, tag="1")]
     pub kind: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
@@ -1428,6 +1463,61 @@ pub struct PictureMeta {
     pub source_id: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(map="string, message", tag="100")]
     pub custom_fields: ::std::collections::HashMap<::prost::alloc::string::String, ::prost_types::Value>,
+}
+/// MediaRef references an audio or video recording (data: URIs are rejected;
+/// remote URLs are stored and never fetched).
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MediaRef {
+    #[prost(enumeration="MediaMimeType", tag="1")]
+    pub mimetype: i32,
+    #[prost(oneof="media_ref::Uri", tags="2, 3")]
+    pub uri: ::core::option::Option<media_ref::Uri>,
+}
+/// Nested message and enum types in `MediaRef`.
+pub mod media_ref {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Uri {
+        #[prost(string, tag="2")]
+        Url(::prost::alloc::string::String),
+        #[prost(string, tag="3")]
+        FilePath(::prost::alloc::string::String),
+    }
+}
+/// TrackItem represents a time-aligned audio/video transcript track (schema 1.12).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TrackItem {
+    #[prost(string, tag="1")]
+    pub self_ref: ::prost::alloc::string::String,
+    #[prost(message, optional, tag="2")]
+    pub parent: ::core::option::Option<RefItem>,
+    #[prost(message, repeated, tag="3")]
+    pub children: ::prost::alloc::vec::Vec<RefItem>,
+    #[prost(enumeration="ContentLayer", tag="4")]
+    pub content_layer: i32,
+    #[prost(message, optional, tag="5")]
+    pub meta: ::core::option::Option<FloatingMeta>,
+    #[prost(enumeration="DocItemLabel", tag="6")]
+    pub label: i32,
+    #[prost(message, repeated, tag="7")]
+    pub prov: ::prost::alloc::vec::Vec<ProvenanceItem>,
+    #[prost(message, repeated, tag="8")]
+    pub captions: ::prost::alloc::vec::Vec<RefItem>,
+    #[prost(message, repeated, tag="9")]
+    pub references: ::prost::alloc::vec::Vec<RefItem>,
+    #[prost(message, repeated, tag="10")]
+    pub footnotes: ::prost::alloc::vec::Vec<RefItem>,
+    #[prost(message, optional, tag="11")]
+    pub image: ::core::option::Option<ImageRef>,
+    #[prost(message, repeated, tag="12")]
+    pub source: ::prost::alloc::vec::Vec<SourceType>,
+    #[prost(message, repeated, tag="13")]
+    pub comments: ::prost::alloc::vec::Vec<FineRef>,
+    #[prost(string, optional, tag="14")]
+    pub label_raw: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(message, optional, tag="15")]
+    pub audio: ::core::option::Option<MediaRef>,
+    #[prost(message, optional, tag="16")]
+    pub video: ::core::option::Option<MediaRef>,
 }
 /// DescriptionMetaField contains an AI-generated detailed description.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -2386,7 +2476,8 @@ pub struct XmlDocumentMeta {
 /// Identifier is one source-scoped identifier.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Identifier {
-    /// The identifier scheme (doi, pmid, issn, publisher-id).
+    /// Raw identifier scheme spelling (doi, pmid, issn, publisher-id, or unknown);
+    /// prefer `scheme` when set.
     #[prost(string, tag="1")]
     pub kind: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
@@ -2399,6 +2490,9 @@ pub struct Identifier {
     /// identifier.
     #[prost(string, optional, tag="4")]
     pub id: ::core::option::Option<::prost::alloc::string::String>,
+    /// Typed identifier scheme when known; unset when unknown (`kind` holds raw).
+    #[prost(enumeration="IdentifierScheme", optional, tag="5")]
+    pub scheme: ::core::option::Option<i32>,
 }
 /// Classification is one classification code the source declares.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -2864,7 +2958,7 @@ pub struct ChangeRecord {
     #[prost(string, tag="1")]
     pub id: ::prost::alloc::string::String,
     /// The change kind in the source's own vocabulary (insert, delete,
-    /// format), lower-cased.
+    /// format), lower-cased; prefer `kind_enum` when set.
     #[prost(string, tag="2")]
     pub kind: ::prost::alloc::string::String,
     #[prost(string, tag="3")]
@@ -2889,6 +2983,9 @@ pub struct ChangeRecord {
     /// The author's comment on the change.
     #[prost(string, optional, tag="9")]
     pub comment: ::core::option::Option<::prost::alloc::string::String>,
+    /// Typed change kind when known; unset when unknown (`kind` holds raw).
+    #[prost(enumeration="ChangeKind", optional, tag="10")]
+    pub kind_enum: ::core::option::Option<i32>,
 }
 /// NamedAnchor is one named position the source declares.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -3172,7 +3269,7 @@ pub struct NamedRange {
     pub has_headers: bool,
     #[prost(bool, tag="4")]
     pub has_totals: bool,
-    /// named or database.
+    /// named or database (raw string companion; prefer `kind_enum` when set).
     #[prost(string, optional, tag="5")]
     pub kind: ::core::option::Option<::prost::alloc::string::String>,
     /// The defining expression when the range is a formula rather than a
@@ -3196,6 +3293,9 @@ pub struct NamedRange {
     /// True when a database range keeps an auto filter on its header row.
     #[prost(bool, tag="12")]
     pub auto_filter: bool,
+    /// Typed range kind when known; unset when unknown (`kind` holds raw).
+    #[prost(enumeration="NamedRangeKind", optional, tag="13")]
+    pub kind_enum: ::core::option::Option<i32>,
 }
 /// PivotSpec is one pivot table definition.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -3776,6 +3876,10 @@ pub enum DocItemLabel {
     Algorithm = 33,
     /// A block quotation; carried on a TextItem, rendered as "text".
     Quote = 34,
+    /// Time-aligned media transcript (schema 1.12, upstream tag 31; deviated
+    /// to 35 here because 31..34 are occupied by SEAL..QUOTE). Set label_raw
+    /// = "track".
+    Track = 35,
 }
 impl DocItemLabel {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -3819,6 +3923,7 @@ impl DocItemLabel {
             Self::Aside => "DOC_ITEM_LABEL_ASIDE",
             Self::Algorithm => "DOC_ITEM_LABEL_ALGORITHM",
             Self::Quote => "DOC_ITEM_LABEL_QUOTE",
+            Self::Track => "DOC_ITEM_LABEL_TRACK",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -3859,6 +3964,7 @@ impl DocItemLabel {
             "DOC_ITEM_LABEL_ASIDE" => Some(Self::Aside),
             "DOC_ITEM_LABEL_ALGORITHM" => Some(Self::Algorithm),
             "DOC_ITEM_LABEL_QUOTE" => Some(Self::Quote),
+            "DOC_ITEM_LABEL_TRACK" => Some(Self::Track),
             _ => None,
         }
     }
@@ -4933,6 +5039,144 @@ impl HumanLanguageLabel {
         }
     }
 }
+/// AdmonitionKind classifies callout blocks across Confluence and markup inputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum AdmonitionKind {
+    Unspecified = 0,
+    Info = 1,
+    Warning = 2,
+    Note = 3,
+    Tip = 4,
+    Important = 5,
+    Caution = 6,
+}
+impl AdmonitionKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "ADMONITION_KIND_UNSPECIFIED",
+            Self::Info => "ADMONITION_KIND_INFO",
+            Self::Warning => "ADMONITION_KIND_WARNING",
+            Self::Note => "ADMONITION_KIND_NOTE",
+            Self::Tip => "ADMONITION_KIND_TIP",
+            Self::Important => "ADMONITION_KIND_IMPORTANT",
+            Self::Caution => "ADMONITION_KIND_CAUTION",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "ADMONITION_KIND_UNSPECIFIED" => Some(Self::Unspecified),
+            "ADMONITION_KIND_INFO" => Some(Self::Info),
+            "ADMONITION_KIND_WARNING" => Some(Self::Warning),
+            "ADMONITION_KIND_NOTE" => Some(Self::Note),
+            "ADMONITION_KIND_TIP" => Some(Self::Tip),
+            "ADMONITION_KIND_IMPORTANT" => Some(Self::Important),
+            "ADMONITION_KIND_CAUTION" => Some(Self::Caution),
+            _ => None,
+        }
+    }
+}
+/// Closed MIME types accepted by docling-core MediaRef (MEDIA_EXTENSIONS).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum MediaMimeType {
+    Unspecified = 0,
+    /// audio/mpeg
+    Mp3 = 1,
+    /// audio/mp4
+    M4a = 2,
+    /// audio/aac
+    Aac = 3,
+    /// audio/ogg
+    Ogg = 4,
+    /// audio/wav
+    Wav = 5,
+    /// audio/flac
+    Flac = 6,
+    /// audio/x-ms-wma
+    Wma = 7,
+    /// audio/x-aiff
+    Aiff = 8,
+    /// video/mp4
+    Mp4 = 9,
+    /// video/webm
+    Webm = 10,
+    /// video/x-matroska
+    Mkv = 11,
+    /// video/quicktime
+    Mov = 12,
+    /// video/x-m4v
+    M4v = 13,
+    /// video/x-ms-wmv
+    Wmv = 14,
+    /// video/x-ms-asf
+    Asf = 15,
+    /// video/x-msvideo
+    Avi = 16,
+    /// video/mpeg
+    Mpg = 17,
+    /// video/x-flv
+    Flv = 18,
+}
+impl MediaMimeType {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "MEDIA_MIME_TYPE_UNSPECIFIED",
+            Self::Mp3 => "MEDIA_MIME_TYPE_MP3",
+            Self::M4a => "MEDIA_MIME_TYPE_M4A",
+            Self::Aac => "MEDIA_MIME_TYPE_AAC",
+            Self::Ogg => "MEDIA_MIME_TYPE_OGG",
+            Self::Wav => "MEDIA_MIME_TYPE_WAV",
+            Self::Flac => "MEDIA_MIME_TYPE_FLAC",
+            Self::Wma => "MEDIA_MIME_TYPE_WMA",
+            Self::Aiff => "MEDIA_MIME_TYPE_AIFF",
+            Self::Mp4 => "MEDIA_MIME_TYPE_MP4",
+            Self::Webm => "MEDIA_MIME_TYPE_WEBM",
+            Self::Mkv => "MEDIA_MIME_TYPE_MKV",
+            Self::Mov => "MEDIA_MIME_TYPE_MOV",
+            Self::M4v => "MEDIA_MIME_TYPE_M4V",
+            Self::Wmv => "MEDIA_MIME_TYPE_WMV",
+            Self::Asf => "MEDIA_MIME_TYPE_ASF",
+            Self::Avi => "MEDIA_MIME_TYPE_AVI",
+            Self::Mpg => "MEDIA_MIME_TYPE_MPG",
+            Self::Flv => "MEDIA_MIME_TYPE_FLV",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "MEDIA_MIME_TYPE_UNSPECIFIED" => Some(Self::Unspecified),
+            "MEDIA_MIME_TYPE_MP3" => Some(Self::Mp3),
+            "MEDIA_MIME_TYPE_M4A" => Some(Self::M4a),
+            "MEDIA_MIME_TYPE_AAC" => Some(Self::Aac),
+            "MEDIA_MIME_TYPE_OGG" => Some(Self::Ogg),
+            "MEDIA_MIME_TYPE_WAV" => Some(Self::Wav),
+            "MEDIA_MIME_TYPE_FLAC" => Some(Self::Flac),
+            "MEDIA_MIME_TYPE_WMA" => Some(Self::Wma),
+            "MEDIA_MIME_TYPE_AIFF" => Some(Self::Aiff),
+            "MEDIA_MIME_TYPE_MP4" => Some(Self::Mp4),
+            "MEDIA_MIME_TYPE_WEBM" => Some(Self::Webm),
+            "MEDIA_MIME_TYPE_MKV" => Some(Self::Mkv),
+            "MEDIA_MIME_TYPE_MOV" => Some(Self::Mov),
+            "MEDIA_MIME_TYPE_M4V" => Some(Self::M4v),
+            "MEDIA_MIME_TYPE_WMV" => Some(Self::Wmv),
+            "MEDIA_MIME_TYPE_ASF" => Some(Self::Asf),
+            "MEDIA_MIME_TYPE_AVI" => Some(Self::Avi),
+            "MEDIA_MIME_TYPE_MPG" => Some(Self::Mpg),
+            "MEDIA_MIME_TYPE_FLV" => Some(Self::Flv),
+            _ => None,
+        }
+    }
+}
 /// TableKind tells a table the collector built from the source's data from
 /// one the source itself lays out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
@@ -5230,6 +5474,42 @@ impl FrontMatterFormat {
         }
     }
 }
+/// IdentifierScheme names the closed identifier schemes on Identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum IdentifierScheme {
+    Unspecified = 0,
+    Doi = 1,
+    Pmid = 2,
+    Issn = 3,
+    PublisherId = 4,
+}
+impl IdentifierScheme {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "IDENTIFIER_SCHEME_UNSPECIFIED",
+            Self::Doi => "IDENTIFIER_SCHEME_DOI",
+            Self::Pmid => "IDENTIFIER_SCHEME_PMID",
+            Self::Issn => "IDENTIFIER_SCHEME_ISSN",
+            Self::PublisherId => "IDENTIFIER_SCHEME_PUBLISHER_ID",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "IDENTIFIER_SCHEME_UNSPECIFIED" => Some(Self::Unspecified),
+            "IDENTIFIER_SCHEME_DOI" => Some(Self::Doi),
+            "IDENTIFIER_SCHEME_PMID" => Some(Self::Pmid),
+            "IDENTIFIER_SCHEME_ISSN" => Some(Self::Issn),
+            "IDENTIFIER_SCHEME_PUBLISHER_ID" => Some(Self::PublisherId),
+            _ => None,
+        }
+    }
+}
 /// Alignment is a horizontal alignment a source declares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -5449,6 +5729,39 @@ impl GenerationIntervention {
         }
     }
 }
+/// ChangeKind classifies a tracked revision record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ChangeKind {
+    Unspecified = 0,
+    Insert = 1,
+    Delete = 2,
+    Format = 3,
+}
+impl ChangeKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "CHANGE_KIND_UNSPECIFIED",
+            Self::Insert => "CHANGE_KIND_INSERT",
+            Self::Delete => "CHANGE_KIND_DELETE",
+            Self::Format => "CHANGE_KIND_FORMAT",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "CHANGE_KIND_UNSPECIFIED" => Some(Self::Unspecified),
+            "CHANGE_KIND_INSERT" => Some(Self::Insert),
+            "CHANGE_KIND_DELETE" => Some(Self::Delete),
+            "CHANGE_KIND_FORMAT" => Some(Self::Format),
+            _ => None,
+        }
+    }
+}
 /// Trapped is a source's own three-valued trapping declaration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -5478,6 +5791,36 @@ impl Trapped {
             "TRAPPED_TRUE" => Some(Self::True),
             "TRAPPED_FALSE" => Some(Self::False),
             "TRAPPED_UNKNOWN" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+}
+/// NamedRangeKind distinguishes spreadsheet named ranges from database ranges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum NamedRangeKind {
+    Unspecified = 0,
+    Named = 1,
+    Database = 2,
+}
+impl NamedRangeKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "NAMED_RANGE_KIND_UNSPECIFIED",
+            Self::Named => "NAMED_RANGE_KIND_NAMED",
+            Self::Database => "NAMED_RANGE_KIND_DATABASE",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "NAMED_RANGE_KIND_UNSPECIFIED" => Some(Self::Unspecified),
+            "NAMED_RANGE_KIND_NAMED" => Some(Self::Named),
+            "NAMED_RANGE_KIND_DATABASE" => Some(Self::Database),
             _ => None,
         }
     }
