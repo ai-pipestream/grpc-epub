@@ -101,7 +101,7 @@ pub struct Document {
     #[prost(message, repeated, tag="19")]
     pub meta_tags: ::prost::alloc::vec::Vec<MetaTag>,
     /// Machine-readable structured data blocks embedded in the source
-    /// (JSON-LD, microdata, OpenGraph), verbatim.
+    /// (JSON-LD, microdata, OpenGraph), decoded.
     #[prost(message, repeated, tag="20")]
     pub structured_data: ::prost::alloc::vec::Vec<StructuredData>,
     /// Media stream metadata for audio and video sources.
@@ -151,6 +151,20 @@ pub struct Document {
     /// failures: the parse stands. Extension beyond the upstream dialect.
     #[prost(message, repeated, tag="31")]
     pub warnings: ::prost::alloc::vec::Vec<CollectorWarning>,
+    /// Every decode step of every generative collector that read this
+    /// document, one entry per page per collector, kept whole beside the
+    /// items those steps produced. Nothing a model returns is dropped: the
+    /// items above are a reading of these steps, and a consumer that wants
+    /// the model's own output, its per-token confidence or the steps a logit
+    /// rule overrode finds them here. Merges append; entries from different
+    /// collectors never collide because each names its source. Extension
+    /// beyond the upstream dialect.
+    #[prost(message, repeated, tag="32")]
+    pub generation_traces: ::prost::alloc::vec::Vec<GenerationTrace>,
+    /// Time-aligned audio/video transcript tracks (schema 1.12; fields 16..32
+    /// are pipestream extensions).
+    #[prost(message, repeated, tag="33")]
+    pub tracks: ::prost::alloc::vec::Vec<TrackItem>,
 }
 /// CollectorWarning is one warning a collector raised while reading the
 /// document.
@@ -159,8 +173,44 @@ pub struct CollectorWarning {
     /// The collector that raised it ("libreoffice", "calamine", "pdf", ...).
     #[prost(message, optional, tag="1")]
     pub source: ::core::option::Option<CollectorSource>,
+    /// The warning in words, for a person. A consumer that acts on a warning
+    /// reads the typed fields below, never this text.
     #[prost(string, tag="2")]
     pub message: ::prost::alloc::string::String,
+    /// What happened. WARNING_CODE_UNSPECIFIED on a warning that so far carries
+    /// words only: a collector's own free-text note, passed on verbatim.
+    #[prost(enumeration="WarningCode", tag="3")]
+    pub code: i32,
+    /// The 1-based page the warning is about, when it is about one page.
+    #[prost(int32, optional, tag="4")]
+    pub page_no: ::core::option::Option<i32>,
+    /// The self_ref of the item the warning is about ("#/tables/3"), when it
+    /// is about one item.
+    #[prost(string, optional, tag="5")]
+    pub item_ref: ::core::option::Option<::prost::alloc::string::String>,
+    /// For a warning about content that was cut: how many bytes were kept and
+    /// how many the source held. bytes_total is unset when the source's size
+    /// is not known (an archive that lost its framing part way through).
+    #[prost(uint64, optional, tag="6")]
+    pub bytes_kept: ::core::option::Option<u64>,
+    #[prost(uint64, optional, tag="7")]
+    pub bytes_total: ::core::option::Option<u64>,
+    /// How many occurrences this one entry stands for, when a collector folded
+    /// repeats of the same finding into it. Unset means one.
+    #[prost(uint64, optional, tag="8")]
+    pub count: ::core::option::Option<u64>,
+    /// The sheet cell the warning is about, when it is about one cell: the
+    /// sheet's name and the cell's zero-based row and column. item_ref still
+    /// names the table the cell belongs to.
+    #[prost(message, optional, tag="9")]
+    pub cell: ::core::option::Option<GridCell>,
+    /// For a warning about a recording that was cut: how much of its timeline
+    /// is in the document and how long the media says it is, in milliseconds.
+    /// duration_total_ms is unset when the media states no length.
+    #[prost(uint64, optional, tag="10")]
+    pub duration_kept_ms: ::core::option::Option<u64>,
+    #[prost(uint64, optional, tag="11")]
+    pub duration_total_ms: ::core::option::Option<u64>,
 }
 /// TextAnalysis is one analyzer run over a window of the document's text
 /// stream: the stream ConvertDocumentResponse.text_offsets indexes, every text
@@ -287,6 +337,15 @@ pub struct DocumentOrigin {
     /// Extension beyond the upstream dialect.
     #[prost(message, repeated, tag="8")]
     pub field_sources: ::prost::alloc::vec::Vec<FieldSource>,
+    /// The character encoding the source's bytes were decoded with, as the
+    /// source declared it or the collector detected it (an IANA charset name).
+    #[prost(string, optional, tag="9")]
+    pub source_encoding: ::core::option::Option<::prost::alloc::string::String>,
+    /// The media type the caller declared for the source. It is the caller's
+    /// claim, kept apart from `mimetype`, which is what the producer settled
+    /// on.
+    #[prost(string, optional, tag="10")]
+    pub declared_mimetype: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// GroupItem represents a logical grouping of document elements.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -312,6 +371,18 @@ pub struct GroupItem {
     /// beyond the upstream dialect).
     #[prost(message, optional, tag="9")]
     pub sheet: ::core::option::Option<SheetMeta>,
+    /// Who produced this group, as items state it on their own `source`
+    /// (extension beyond the upstream dialect).
+    #[prost(message, repeated, tag="10")]
+    pub source: ::prost::alloc::vec::Vec<SourceType>,
+    /// Spine attributes when this group is one spine item of an EPUB
+    /// (extension beyond the upstream dialect).
+    #[prost(message, optional, tag="11")]
+    pub spine: ::core::option::Option<SpineItemMeta>,
+    /// Slide attributes when this group is a presentation slide (extension
+    /// beyond the upstream dialect).
+    #[prost(message, optional, tag="12")]
+    pub slide: ::core::option::Option<SlideMeta>,
 }
 /// RefItem is a JSON Pointer reference to another item in the document.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -356,10 +427,9 @@ pub struct FineRef {
 }
 /// TrackSource identifies a cue in a media track (audio, video, subtitles).
 ///
-/// The Pydantic model carries a `kind: Literal\["track"\]` discriminator field.
-/// On the wire, that role is played by the parent `SourceType` oneof tag:
-/// selecting `track` already identifies the variant. We deliberately omit a
-/// redundant `kind` string field here.
+/// `end_time == start_time` represents a documented instant; `end_time < start_time`
+/// is invalid. The Pydantic model carries a `kind: Literal\["track"\]` discriminator
+/// field; on the wire that role is played by the parent `SourceType` oneof tag.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TrackSource {
     #[prost(double, tag="1")]
@@ -403,6 +473,14 @@ pub struct CollectorSource {
     pub raw_score_kind: ::core::option::Option<::prost::alloc::string::String>,
     /// How many samples the score aggregates, so a three-token mean and a
     /// three-thousand-token mean stay distinguishable.
+    ///
+    /// A generative collector (a document VLM decoding token by token) has no
+    /// self-reported quality score; its only confidence signal is the
+    /// log-probability of each token it chose. Such a collector sets
+    /// raw_score to the aggregate over the item's tokens, raw_score_kind to
+    /// the aggregate's name ("mean_logprob"), and raw_score_samples to the
+    /// token count. The per-token values themselves are in
+    /// Document.generation_traces.
     #[prost(uint64, optional, tag="7")]
     pub raw_score_samples: ::core::option::Option<u64>,
 }
@@ -440,7 +518,7 @@ pub struct CollectorClaim {
 /// SourceType is a union of possible source descriptors.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SourceType {
-    #[prost(oneof="source_type::Source", tags="1, 2, 3")]
+    #[prost(oneof="source_type::Source", tags="1, 2, 3, 4, 5")]
     pub source: ::core::option::Option<source_type::Source>,
 }
 /// Nested message and enum types in `SourceType`.
@@ -455,7 +533,60 @@ pub mod source_type {
         /// upstream dialect).
         #[prost(message, tag="3")]
         Generation(super::GenerationSource),
+        /// Where in an XML source the content came from (extension beyond the
+        /// upstream dialect).
+        #[prost(message, tag="4")]
+        Xml(super::XmlSource),
+        /// Which part of a MIME message the content came from (extension beyond
+        /// the upstream dialect).
+        #[prost(message, tag="5")]
+        MimePart(super::MimePartSource),
     }
+}
+/// MimePartSource locates content in the MIME message it was read from.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MimePartSource {
+    /// The part's position in the message's part tree ("1.2").
+    #[prost(string, tag="1")]
+    pub part_id: ::prost::alloc::string::String,
+    /// The part's Content-ID, without its angle brackets, when it has one.
+    #[prost(string, optional, tag="2")]
+    pub content_id: ::core::option::Option<::prost::alloc::string::String>,
+    /// The part's own content type, as its header states it.
+    #[prost(string, optional, tag="3")]
+    pub content_type: ::core::option::Option<::prost::alloc::string::String>,
+}
+/// XmlSource locates content in the XML source it was read from.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct XmlSource {
+    /// The element's path from the root, in the source's own element names.
+    #[prost(string, tag="1")]
+    pub path: ::prost::alloc::string::String,
+    /// The role the collector's dialect mapping gave the element (what it was
+    /// read as), in the dialect's own vocabulary.
+    #[prost(string, tag="2")]
+    pub role: ::prost::alloc::string::String,
+    /// The element's id attribute, when it has one.
+    #[prost(string, optional, tag="3")]
+    pub element_id: ::core::option::Option<::prost::alloc::string::String>,
+    /// The element's position among the elements the collector read, in
+    /// document order.
+    #[prost(uint64, optional, tag="4")]
+    pub ordinal: ::core::option::Option<u64>,
+    /// True when the text came from a CDATA section.
+    #[prost(bool, tag="5")]
+    pub from_cdata: bool,
+    /// For an annotation that the source attaches to other elements (an XBRL
+    /// footnote): the ids of the elements it annotates.
+    #[prost(string, repeated, tag="6")]
+    pub annotates: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// The link role the source gives that attachment (an XBRL footnote's
+    /// xlink:role).
+    #[prost(string, optional, tag="7")]
+    pub link_role: ::core::option::Option<::prost::alloc::string::String>,
+    /// The xml:lang in force on the element.
+    #[prost(string, optional, tag="8")]
+    pub language: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// BaseMeta contains metadata fields common to most document items.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -653,7 +784,8 @@ pub struct TextItemBase {
     #[prost(message, repeated, tag="14")]
     pub spans: ::prost::alloc::vec::Vec<InlineSpan>,
     /// Admonition kind for callout blocks (info, warning, note, tip), when the
-    /// source marks one (extension beyond the upstream dialect).
+    /// source marks one (extension beyond the upstream dialect). Raw fallback;
+    /// prefer admonition_kind_enum when set.
     #[prost(string, optional, tag="15")]
     pub admonition_kind: ::core::option::Option<::prost::alloc::string::String>,
     /// Raw label fallback for forward-compatibility with newer label vocabularies.
@@ -699,6 +831,35 @@ pub struct TextItemBase {
     /// Empty for single-source items. Extension beyond the upstream dialect.
     #[prost(message, repeated, tag="25")]
     pub field_sources: ::prost::alloc::vec::Vec<FieldSource>,
+    /// Markup attributes in source order, including lexical presence and locations.
+    #[prost(message, repeated, tag="26")]
+    pub source_attributes: ::prost::alloc::vec::Vec<SourceAttribute>,
+    /// The source's named page style this item belongs to, for header and
+    /// footer text that repeats on every page of that style.
+    #[prost(string, optional, tag="27")]
+    pub page_style_name: ::core::option::Option<::prost::alloc::string::String>,
+    /// Typed admonition kind for callout blocks when known; unset when unknown
+    /// (admonition_kind holds the raw spelling).
+    #[prost(enumeration="AdmonitionKind", optional, tag="28")]
+    pub admonition_kind_enum: ::core::option::Option<i32>,
+}
+/// A markup attribute's decoded value and source spelling. Presence distinguishes
+/// a bare attribute from an explicitly empty value without inventing source bytes.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SourceAttribute {
+    #[prost(string, tag="1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag="2")]
+    pub name_raw: ::prost::alloc::string::String,
+    #[prost(string, optional, tag="3")]
+    pub value: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(message, optional, tag="4")]
+    pub name_span: ::core::option::Option<ByteSpan>,
+    #[prost(message, optional, tag="5")]
+    pub value_span: ::core::option::Option<ByteSpan>,
+    /// Absent when an older producer cannot distinguish lexical value presence.
+    #[prost(bool, optional, tag="6")]
+    pub value_present: ::core::option::Option<bool>,
 }
 /// TitleItem represents a document title or major heading.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -843,6 +1004,12 @@ pub struct ProvenanceItem {
     /// half-open), for line-addressed sources.
     #[prost(message, optional, tag="8")]
     pub line_range: ::core::option::Option<LineSpan>,
+    /// How sure the reader is that the content at this location is what it
+    /// read, from 0 to 1, when the reader states it per location (a speech
+    /// recognizer's probability for one word, an OCR engine's for one line).
+    /// Unset when the reader gives none: unknown, not zero.
+    #[prost(double, optional, tag="9")]
+    pub confidence: ::core::option::Option<f64>,
 }
 /// LineSpan is a half-open 1-based source line range.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -884,6 +1051,17 @@ pub struct ImageRef {
     /// (20%, 5cm, 0.8 of the text width); `size` stays unset then.
     #[prost(string, optional, tag="5")]
     pub size_raw: ::core::option::Option<::prost::alloc::string::String>,
+    /// The image's own bytes, encoded as `mimetype` says, when the producer
+    /// holds them. A producer that has the bytes fills this field; it does not
+    /// spell them as a data: URI in `uri`, which is for a reference to an
+    /// image held elsewhere.
+    #[prost(bytes="vec", optional, tag="6")]
+    pub data: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+    /// The reference exactly as the source wrote it (an HTML src attribute
+    /// such as "../images/a.jpg"), when `uri` holds a resolved form of it.
+    /// Unset when `uri` is the source's own spelling.
+    #[prost(string, optional, tag="7")]
+    pub source_ref: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// Size represents 2D dimensions (width and height).
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
@@ -900,6 +1078,9 @@ pub struct Size {
 /// DescriptionAnnotation is a text description annotation on a picture or table.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct DescriptionAnnotation {
+    /// Deprecated: the enclosing PictureAnnotation/TableAnnotation oneof types this
+    /// arm; reserve field 1 on the next breaking pass.
+    #[deprecated]
     #[prost(string, tag="1")]
     pub kind: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
@@ -907,7 +1088,10 @@ pub struct DescriptionAnnotation {
     #[prost(string, tag="3")]
     pub provenance: ::prost::alloc::string::String,
 }
-/// MiscAnnotation holds arbitrary annotation data as a struct.
+/// MiscAnnotation holds arbitrary annotation data as a struct. It exists
+/// for the upstream dialect only and no producer in the fleet writes it: an
+/// annotation whose shape is known gets a typed arm on PictureAnnotation or
+/// TableAnnotation, as the barcode did.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MiscAnnotation {
     #[prost(string, tag="1")]
@@ -928,6 +1112,9 @@ pub struct PictureClassificationClass {
 /// PictureClassificationData contains classification results for a picture.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PictureClassificationData {
+    /// Deprecated: the enclosing PictureAnnotation/TableAnnotation oneof types this
+    /// arm; reserve field 1 on the next breaking pass.
+    #[deprecated]
     #[prost(string, tag="1")]
     pub kind: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
@@ -938,6 +1125,9 @@ pub struct PictureClassificationData {
 /// PictureMoleculeData contains chemical structure information for a picture.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PictureMoleculeData {
+    /// Deprecated: the enclosing PictureAnnotation oneof types this arm; reserve
+    /// field 1 on the next breaking pass.
+    #[deprecated]
     #[prost(string, tag="1")]
     pub kind: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
@@ -954,6 +1144,9 @@ pub struct PictureMoleculeData {
 /// PictureTabularChartData contains tabular chart data extracted from a picture.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PictureTabularChartData {
+    /// Deprecated: the enclosing PictureAnnotation oneof types this arm; reserve
+    /// field 1 on the next breaking pass.
+    #[deprecated]
     #[prost(string, tag="1")]
     pub kind: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
@@ -961,7 +1154,8 @@ pub struct PictureTabularChartData {
     #[prost(message, optional, tag="3")]
     pub chart_data: ::core::option::Option<TableData>,
 }
-/// ChartLine represents a single line in a line chart.
+/// ChartLine represents a single line in a line chart. `label` is the name
+/// of the series the line draws.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ChartLine {
     #[prost(string, tag="1")]
@@ -972,6 +1166,9 @@ pub struct ChartLine {
 /// PictureLineChartData contains line chart data extracted from a picture.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PictureLineChartData {
+    /// Deprecated: the enclosing PictureAnnotation oneof types this arm; reserve
+    /// field 1 on the next breaking pass.
+    #[deprecated]
     #[prost(string, tag="1")]
     pub kind: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
@@ -994,6 +1191,9 @@ pub struct ChartBar {
 /// PictureBarChartData contains bar chart data extracted from a picture.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PictureBarChartData {
+    /// Deprecated: the enclosing PictureAnnotation oneof types this arm; reserve
+    /// field 1 on the next breaking pass.
+    #[deprecated]
     #[prost(string, tag="1")]
     pub kind: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
@@ -1004,6 +1204,12 @@ pub struct PictureBarChartData {
     pub y_axis_label: ::prost::alloc::string::String,
     #[prost(message, repeated, tag="5")]
     pub bars: ::prost::alloc::vec::Vec<ChartBar>,
+    /// The name of the series these bars belong to, as the source states it.
+    /// The message holds one series, so a chart with several series is one
+    /// annotation per series and this field tells them apart. Unset when the
+    /// source does not name the series.
+    #[prost(string, optional, tag="6")]
+    pub series_name: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// ChartStackedBar represents a stacked bar with multiple labeled segments.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1016,6 +1222,9 @@ pub struct ChartStackedBar {
 /// PictureStackedBarChartData contains stacked bar chart data.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PictureStackedBarChartData {
+    /// Deprecated: the enclosing PictureAnnotation oneof types this arm; reserve
+    /// field 1 on the next breaking pass.
+    #[deprecated]
     #[prost(string, tag="1")]
     pub kind: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
@@ -1038,12 +1247,19 @@ pub struct ChartSlice {
 /// PicturePieChartData contains pie chart data extracted from a picture.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PicturePieChartData {
+    /// Deprecated: the enclosing PictureAnnotation oneof types this arm; reserve
+    /// field 1 on the next breaking pass.
+    #[deprecated]
     #[prost(string, tag="1")]
     pub kind: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
     pub title: ::prost::alloc::string::String,
     #[prost(message, repeated, tag="3")]
     pub slices: ::prost::alloc::vec::Vec<ChartSlice>,
+    /// The name of the series these slices belong to, as on
+    /// PictureBarChartData.
+    #[prost(string, optional, tag="4")]
+    pub series_name: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// ChartPoint represents a single point in a scatter chart.
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
@@ -1059,6 +1275,9 @@ pub struct ChartPoint {
 /// PictureScatterChartData contains scatter chart data extracted from a picture.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PictureScatterChartData {
+    /// Deprecated: the enclosing PictureAnnotation oneof types this arm; reserve
+    /// field 1 on the next breaking pass.
+    #[deprecated]
     #[prost(string, tag="1")]
     pub kind: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
@@ -1069,6 +1288,10 @@ pub struct PictureScatterChartData {
     pub y_axis_label: ::prost::alloc::string::String,
     #[prost(message, repeated, tag="5")]
     pub points: ::prost::alloc::vec::Vec<ChartPoint>,
+    /// The name of the series these points belong to, as on
+    /// PictureBarChartData.
+    #[prost(string, optional, tag="6")]
+    pub series_name: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// PictureAnnotation is a union of all annotation types that can appear on a picture.
 ///
@@ -1230,8 +1453,71 @@ pub struct PictureMeta {
     /// slot never has to hold two source strings.
     #[prost(string, optional, tag="12")]
     pub accessibility_title: ::core::option::Option<::prost::alloc::string::String>,
+    /// The source's alternative text for the picture (an HTML alt attribute),
+    /// verbatim.
+    #[prost(string, optional, tag="13")]
+    pub alt_text: ::core::option::Option<::prost::alloc::string::String>,
+    /// The id the source's own packaging gives the image resource (an EPUB
+    /// manifest item id, an office relationship id).
+    #[prost(string, optional, tag="14")]
+    pub source_id: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(map="string, message", tag="100")]
     pub custom_fields: ::std::collections::HashMap<::prost::alloc::string::String, ::prost_types::Value>,
+}
+/// MediaRef references an audio or video recording (data: URIs are rejected;
+/// remote URLs are stored and never fetched).
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MediaRef {
+    #[prost(enumeration="MediaMimeType", tag="1")]
+    pub mimetype: i32,
+    #[prost(oneof="media_ref::Uri", tags="2, 3")]
+    pub uri: ::core::option::Option<media_ref::Uri>,
+}
+/// Nested message and enum types in `MediaRef`.
+pub mod media_ref {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Uri {
+        #[prost(string, tag="2")]
+        Url(::prost::alloc::string::String),
+        #[prost(string, tag="3")]
+        FilePath(::prost::alloc::string::String),
+    }
+}
+/// TrackItem represents a time-aligned audio/video transcript track (schema 1.12).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TrackItem {
+    #[prost(string, tag="1")]
+    pub self_ref: ::prost::alloc::string::String,
+    #[prost(message, optional, tag="2")]
+    pub parent: ::core::option::Option<RefItem>,
+    #[prost(message, repeated, tag="3")]
+    pub children: ::prost::alloc::vec::Vec<RefItem>,
+    #[prost(enumeration="ContentLayer", tag="4")]
+    pub content_layer: i32,
+    #[prost(message, optional, tag="5")]
+    pub meta: ::core::option::Option<FloatingMeta>,
+    #[prost(enumeration="DocItemLabel", tag="6")]
+    pub label: i32,
+    #[prost(message, repeated, tag="7")]
+    pub prov: ::prost::alloc::vec::Vec<ProvenanceItem>,
+    #[prost(message, repeated, tag="8")]
+    pub captions: ::prost::alloc::vec::Vec<RefItem>,
+    #[prost(message, repeated, tag="9")]
+    pub references: ::prost::alloc::vec::Vec<RefItem>,
+    #[prost(message, repeated, tag="10")]
+    pub footnotes: ::prost::alloc::vec::Vec<RefItem>,
+    #[prost(message, optional, tag="11")]
+    pub image: ::core::option::Option<ImageRef>,
+    #[prost(message, repeated, tag="12")]
+    pub source: ::prost::alloc::vec::Vec<SourceType>,
+    #[prost(message, repeated, tag="13")]
+    pub comments: ::prost::alloc::vec::Vec<FineRef>,
+    #[prost(string, optional, tag="14")]
+    pub label_raw: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(message, optional, tag="15")]
+    pub audio: ::core::option::Option<MediaRef>,
+    #[prost(message, optional, tag="16")]
+    pub video: ::core::option::Option<MediaRef>,
 }
 /// DescriptionMetaField contains an AI-generated detailed description.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1395,6 +1681,40 @@ pub struct TableData {
     /// the upstream dialect.
     #[prost(message, optional, tag="10")]
     pub record_layout: ::core::option::Option<RecordLayoutMeta>,
+    /// Named source table declarations, distinct from the sheet-wide cell grid.
+    #[prost(message, repeated, tag="11")]
+    pub declared_tables: ::prost::alloc::vec::Vec<DeclaredSheetTable>,
+    /// Cells the source holds for this table whose row and column could not be
+    /// resolved. They belong to the table but are in neither `table_cells` nor
+    /// `grid`; each keeps its text and, where the source names its cells, its
+    /// source_name.
+    #[prost(message, repeated, tag="12")]
+    pub unplaced_cells: ::prost::alloc::vec::Vec<TableCell>,
+    /// What the table is, when it is not a table the source laid out.
+    #[prost(enumeration="TableKind", tag="13")]
+    pub kind: i32,
+    /// Where grid cell (0, 0) sits in the source's own grid, for a table cut
+    /// out of a larger one: a sheet whose used range starts at M50 has origin
+    /// row 49, col 12, and its grid holds the used range only. A cell's
+    /// position in the source is its grid position plus the origin. Unset
+    /// when the grid starts at the source's first row and column.
+    #[prost(message, optional, tag="14")]
+    pub origin: ::core::option::Option<GridCell>,
+}
+/// One named table declared by a workbook, preserving its own schema and bands.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DeclaredSheetTable {
+    #[prost(string, tag="1")]
+    pub name: ::prost::alloc::string::String,
+    /// Absolute sheet coordinates with inclusive last row and column.
+    #[prost(message, optional, tag="2")]
+    pub range: ::core::option::Option<GridSpan>,
+    #[prost(uint32, tag="3")]
+    pub header_row_count: u32,
+    #[prost(uint32, tag="4")]
+    pub totals_row_count: u32,
+    #[prost(string, repeated, tag="5")]
+    pub columns: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// TableRow represents a single row in the table.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1445,6 +1765,10 @@ pub struct TableCell {
     pub align: ::core::option::Option<i32>,
     #[prost(enumeration="VerticalAlignment", optional, tag="17")]
     pub valign: ::core::option::Option<i32>,
+    /// The cell's own name in the source (a text table's "A1"), when the
+    /// source names its cells.
+    #[prost(string, optional, tag="18")]
+    pub source_name: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// KeyValueItem represents a key-value pair extracted from forms.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1606,7 +1930,9 @@ pub struct FieldItem {
     /// The field's span in the document's annotation space.
     #[prost(message, optional, tag="13")]
     pub span: ::core::option::Option<FineRef>,
-    /// Fieldmark parameters, a genuinely open per-field vocabulary.
+    /// Fieldmark parameters as text, a genuinely open per-field vocabulary.
+    /// A producer that knows each parameter's stored type fills
+    /// typed_parameters instead; this map then stays empty.
     #[prost(map="string, string", tag="14")]
     pub parameters: ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
     // The interactive state of the field, typed (extensions beyond the
@@ -1642,6 +1968,44 @@ pub struct FieldItem {
     /// PdfWidget.widget_description.
     #[prost(string, optional, tag="21")]
     pub description: ::core::option::Option<::prost::alloc::string::String>,
+    /// The field's parameters in the type the source stored each one in, in
+    /// source order. The names are the source's own open vocabulary; the
+    /// values are typed.
+    #[prost(message, repeated, tag="22")]
+    pub typed_parameters: ::prost::alloc::vec::Vec<FieldParameter>,
+}
+/// FieldParameter is one named parameter of a form field, in its stored
+/// type.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FieldParameter {
+    #[prost(string, tag="1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(oneof="field_parameter::Value", tags="2, 3, 4, 5, 6")]
+    pub value: ::core::option::Option<field_parameter::Value>,
+}
+/// Nested message and enum types in `FieldParameter`.
+pub mod field_parameter {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Value {
+        #[prost(bool, tag="2")]
+        BoolValue(bool),
+        #[prost(int64, tag="3")]
+        IntValue(i64),
+        #[prost(double, tag="4")]
+        DoubleValue(f64),
+        #[prost(string, tag="5")]
+        StringValue(::prost::alloc::string::String),
+        /// A list-of-text value (a dropdown's entries).
+        #[prost(message, tag="6")]
+        StringList(super::StringList),
+    }
+}
+/// StringList is a list of strings where a oneof needs one as a single
+/// arm.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct StringList {
+    #[prost(string, repeated, tag="1")]
+    pub values: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// PageItem represents metadata about a single page in the document.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1691,6 +2055,12 @@ pub struct PageQuality {
     /// Rotation the producer detected and applied, degrees clockwise.
     #[prost(double, optional, tag="4")]
     pub rotation_degrees: ::core::option::Option<f64>,
+    /// True when this page's embedded text layer was dropped and replaced by
+    /// full-page OCR because replace_broken_text_layer was set and the layer
+    /// was incomplete. Distinct from a low parse_score: that score still
+    /// describes the PDF layer, not the replacement.
+    #[prost(bool, optional, tag="5")]
+    pub text_layer_replaced: ::core::option::Option<bool>,
 }
 // ============================================================================
 // Model extensions
@@ -1795,6 +2165,12 @@ pub struct InlineSpan {
     /// Interlinear annotation over the run (ruby text).
     #[prost(string, optional, tag="16")]
     pub annotation: ::core::option::Option<::prost::alloc::string::String>,
+    /// The frame the link opens in, as the source states it ("_blank").
+    #[prost(string, optional, tag="17")]
+    pub hyperlink_target_frame: ::core::option::Option<::prost::alloc::string::String>,
+    /// The link's name as authored, when the source gives links names.
+    #[prost(string, optional, tag="18")]
+    pub hyperlink_name: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// DocumentMeta carries the metadata the source declares about itself.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1898,11 +2274,210 @@ pub struct DocumentMeta {
     pub field_sources: ::prost::alloc::vec::Vec<FieldSource>,
     #[prost(map="string, string", tag="100")]
     pub extra: ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
+    /// Source-declared workbook/document properties, retained as typed metadata.
+    #[prost(string, optional, tag="36")]
+    pub description: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag="37")]
+    pub category: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag="38")]
+    pub content_status: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag="39")]
+    pub revision: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag="40")]
+    pub application_version: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag="41")]
+    pub company: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag="42")]
+    pub manager: ::core::option::Option<::prost::alloc::string::String>,
+    /// Dated events in the source's own history (a journal article's received
+    /// and accepted dates). `created` and `modified` keep their meaning; this
+    /// list holds every dated event the source names, including those two
+    /// when the source lists them here.
+    #[prost(message, repeated, tag="43")]
+    pub history_dates: ::prost::alloc::vec::Vec<HistoryDate>,
+    /// The people and bodies credited with the work, each with the roles the
+    /// source gives. `authors` stays the plain list of names.
+    #[prost(message, repeated, tag="44")]
+    pub creators: ::prost::alloc::vec::Vec<Creator>,
+    /// The front matter block a markup source opens with (a Markdown or Org
+    /// file's YAML or TOML header), as a typed tree in source order, and the
+    /// syntax it was written in.
+    #[prost(enumeration="FrontMatterFormat", optional, tag="45")]
+    pub front_matter_format: ::core::option::Option<i32>,
+    #[prost(message, repeated, tag="46")]
+    pub front_matter: ::prost::alloc::vec::Vec<FrontMatterEntry>,
+    /// What an XML source is, beyond its namespaces and schema locations.
+    #[prost(message, optional, tag="47")]
+    pub xml: ::core::option::Option<XmlDocumentMeta>,
+    /// The publisher the source names.
+    #[prost(string, optional, tag="48")]
+    pub publisher: ::core::option::Option<::prost::alloc::string::String>,
+    /// The picture that is the work's cover (a book's cover image, an office
+    /// file's thumbnail), when the source marks one.
+    #[prost(message, optional, tag="49")]
+    pub cover: ::core::option::Option<RefItem>,
+    /// What an EPUB package says about its own files.
+    #[prost(message, optional, tag="50")]
+    pub epub: ::core::option::Option<EpubPackageMeta>,
+    /// Titles the source states beside its main one (a subtitle, a short
+    /// title, the title of the collection it belongs to), each with its kind.
+    /// `title` stays the main title.
+    #[prost(message, repeated, tag="51")]
+    pub title_variants: ::prost::alloc::vec::Vec<TitleVariant>,
+    /// Dublin Core statements the source makes that have no field of their
+    /// own above (source, type, format, coverage, relation), one entry per
+    /// statement in source order. A statement that has a typed field (a
+    /// dc:creator is `creators`, a dc:publisher is `publisher`) goes there
+    /// and is not repeated here.
+    #[prost(message, repeated, tag="52")]
+    pub dublin_core: ::prost::alloc::vec::Vec<DublinCoreStatement>,
+}
+/// TitleVariant is one title a source states beside its main title.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TitleVariant {
+    #[prost(string, tag="1")]
+    pub value: ::prost::alloc::string::String,
+    #[prost(enumeration="TitleKind", tag="2")]
+    pub kind: i32,
+    /// The kind as the source spelled it, when it is none of the named ones
+    /// (kind is TITLE_KIND_OTHER then).
+    #[prost(string, optional, tag="3")]
+    pub kind_raw: ::core::option::Option<::prost::alloc::string::String>,
+    /// BCP 47 language tag of this title, when the source states one.
+    #[prost(string, optional, tag="4")]
+    pub language: ::core::option::Option<::prost::alloc::string::String>,
+}
+/// DublinCoreStatement is one Dublin Core element a source states.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DublinCoreStatement {
+    #[prost(enumeration="DublinCoreElement", tag="1")]
+    pub element: i32,
+    #[prost(string, tag="2")]
+    pub value: ::prost::alloc::string::String,
+    /// The encoding scheme the source names for the value (opf:scheme,
+    /// xsi:type), when it names one.
+    #[prost(string, optional, tag="3")]
+    pub scheme: ::core::option::Option<::prost::alloc::string::String>,
+    /// BCP 47 language tag of the value, when the source states one.
+    #[prost(string, optional, tag="4")]
+    pub language: ::core::option::Option<::prost::alloc::string::String>,
+    /// The term as the source wrote it when it refines an element or lies
+    /// outside the fifteen ("dcterms:isPartOf"); `element` is then the
+    /// element it refines, or DUBLIN_CORE_ELEMENT_UNSPECIFIED.
+    #[prost(string, optional, tag="5")]
+    pub term: ::core::option::Option<::prost::alloc::string::String>,
+}
+/// EpubPackageMeta names the files an EPUB package is built from, as paths
+/// inside the container.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct EpubPackageMeta {
+    /// The package document.
+    #[prost(string, optional, tag="1")]
+    pub opf_href: ::core::option::Option<::prost::alloc::string::String>,
+    /// The navigation document (EPUB 3) and the NCX table of contents
+    /// (EPUB 2), where the package has them.
+    #[prost(string, optional, tag="2")]
+    pub nav_href: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag="3")]
+    pub ncx_href: ::core::option::Option<::prost::alloc::string::String>,
+    /// The id the package's unique-identifier attribute names: the
+    /// Identifier.id of the one entry in DocumentMeta.identifiers that the
+    /// package declares as its own.
+    #[prost(string, optional, tag="4")]
+    pub unique_identifier_id: ::core::option::Option<::prost::alloc::string::String>,
+}
+/// HistoryDate is one dated event in a source's history.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct HistoryDate {
+    /// The event as the source names it ("received", "accepted", "rev-recd").
+    #[prost(string, tag="1")]
+    pub kind: ::prost::alloc::string::String,
+    /// The date as a wall-clock value, for a source that states a date without
+    /// an instant; `instant` when it states one. `raw` keeps the source's own
+    /// spelling and is the only field set when the value does not parse.
+    #[prost(message, optional, tag="2")]
+    pub civil: ::core::option::Option<CivilDateTime>,
+    #[prost(message, optional, tag="3")]
+    pub instant: ::core::option::Option<::prost_types::Timestamp>,
+    #[prost(string, optional, tag="4")]
+    pub raw: ::core::option::Option<::prost::alloc::string::String>,
+}
+/// Creator is one person or body credited with the work.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Creator {
+    #[prost(string, tag="1")]
+    pub name: ::prost::alloc::string::String,
+    /// The roles the source gives, as it writes them (MARC relator codes such
+    /// as "aut" and "edt").
+    #[prost(string, repeated, tag="2")]
+    pub roles: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// The name in its sorting form ("Austen, Jane"), when the source states
+    /// one.
+    #[prost(string, optional, tag="3")]
+    pub file_as: ::core::option::Option<::prost::alloc::string::String>,
+}
+/// FrontMatterValue is one value of a front matter block, in the type the
+/// source's syntax gives it. It exists for front matter only: data whose
+/// shape the fleet knows gets its own typed field.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FrontMatterValue {
+    #[prost(oneof="front_matter_value::Kind", tags="1, 2, 3, 4, 5, 6, 7")]
+    pub kind: ::core::option::Option<front_matter_value::Kind>,
+}
+/// Nested message and enum types in `FrontMatterValue`.
+pub mod front_matter_value {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Kind {
+        #[prost(string, tag="1")]
+        Text(::prost::alloc::string::String),
+        #[prost(double, tag="2")]
+        Number(f64),
+        #[prost(bool, tag="3")]
+        Boolean(bool),
+        #[prost(message, tag="4")]
+        Datetime(super::CivilDateTime),
+        #[prost(message, tag="5")]
+        List(super::FrontMatterList),
+        #[prost(message, tag="6")]
+        Map(super::FrontMatterMap),
+        #[prost(int64, tag="7")]
+        Integer(i64),
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FrontMatterList {
+    #[prost(message, repeated, tag="1")]
+    pub values: ::prost::alloc::vec::Vec<FrontMatterValue>,
+}
+/// FrontMatterMap keeps its entries in source order.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FrontMatterMap {
+    #[prost(message, repeated, tag="1")]
+    pub entries: ::prost::alloc::vec::Vec<FrontMatterEntry>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FrontMatterEntry {
+    #[prost(string, tag="1")]
+    pub key: ::prost::alloc::string::String,
+    #[prost(message, optional, tag="2")]
+    pub value: ::core::option::Option<FrontMatterValue>,
+}
+/// XmlDocumentMeta says what an XML source is.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct XmlDocumentMeta {
+    /// The dialect the collector read the source as ("jats", "uspto", "xbrl",
+    /// "doclang", "mets_gbs").
+    #[prost(string, optional, tag="1")]
+    pub dialect: ::core::option::Option<::prost::alloc::string::String>,
+    /// The namespace of the source's root element.
+    #[prost(string, optional, tag="2")]
+    pub root_namespace: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// Identifier is one source-scoped identifier.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Identifier {
-    /// The identifier scheme (doi, pmid, issn, publisher-id).
+    /// Raw identifier scheme spelling (doi, pmid, issn, publisher-id, or unknown);
+    /// prefer `scheme` when set.
     #[prost(string, tag="1")]
     pub kind: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
@@ -1910,6 +2485,14 @@ pub struct Identifier {
     /// The scope the source attaches (electronic vs print ISSN).
     #[prost(string, optional, tag="3")]
     pub scope: ::core::option::Option<::prost::alloc::string::String>,
+    /// The identifier's own id in the source (the id attribute of an EPUB
+    /// dc:identifier), when it has one, so another field can name this
+    /// identifier.
+    #[prost(string, optional, tag="4")]
+    pub id: ::core::option::Option<::prost::alloc::string::String>,
+    /// Typed identifier scheme when known; unset when unknown (`kind` holds raw).
+    #[prost(enumeration="IdentifierScheme", optional, tag="5")]
+    pub scheme: ::core::option::Option<i32>,
 }
 /// Classification is one classification code the source declares.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -1971,7 +2554,18 @@ pub struct CellValue {
     /// The source's display format string for the value.
     #[prost(string, optional, tag="10")]
     pub number_format: ::core::option::Option<::prost::alloc::string::String>,
-    #[prost(oneof="cell_value::Kind", tags="1, 2, 3, 4, 5")]
+    /// The source formula alongside its cached typed result in `kind`. Older
+    /// producers may instead use the legacy `formula` arm without a cached value.
+    #[prost(string, optional, tag="11")]
+    pub formula_source: ::core::option::Option<::prost::alloc::string::String>,
+    /// Source workbook style index when the reader exposes it.
+    #[prost(uint32, optional, tag="12")]
+    pub style_id: ::core::option::Option<u32>,
+    /// Source number-format identifier, including reserved/localized formats
+    /// whose display code is unavailable.
+    #[prost(uint32, optional, tag="13")]
+    pub number_format_id: ::core::option::Option<u32>,
+    #[prost(oneof="cell_value::Kind", tags="1, 2, 3, 4, 5, 6, 7")]
     pub kind: ::core::option::Option<cell_value::Kind>,
 }
 /// Nested message and enum types in `CellValue`.
@@ -1993,7 +2587,26 @@ pub mod cell_value {
         /// failure marker).
         #[prost(string, tag="5")]
         Error(::prost::alloc::string::String),
+        /// An exact decimal the source states (a packed-decimal amount, a
+        /// monetary fact). A producer writes `number` only for a value the
+        /// source itself holds as floating point.
+        #[prost(message, tag="6")]
+        Decimal(super::ExactDecimal),
+        /// An exact integer the source states; a double holds integers exactly
+        /// only up to 2^53.
+        #[prost(int64, tag="7")]
+        Integer(i64),
     }
+}
+/// ExactDecimal is a decimal number with no rounding: unscaled * 10^-scale.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ExactDecimal {
+    /// The signed integer digits without a decimal point ("-1234567"); it may
+    /// be longer than an int64 holds.
+    #[prost(string, tag="1")]
+    pub unscaled: ::prost::alloc::string::String,
+    #[prost(int32, tag="2")]
+    pub scale: i32,
 }
 /// CivilDateTime is a wall-clock date or datetime as the source wrote it,
 /// without inventing a timezone the source never stated.
@@ -2112,15 +2725,106 @@ pub struct MetaTag {
     #[prost(string, tag="2")]
     pub content: ::prost::alloc::string::String,
 }
-/// StructuredData is one machine-readable data block embedded in the source,
-/// verbatim.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+/// StructuredData is one machine-readable data block embedded in the source
+/// (a JSON-LD script, a microdata or RDFa scope), decoded into the things it
+/// describes. The block's own text is not repeated here: where the source
+/// holds it as text, `item_ref` names the document item that carries it.
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct StructuredData {
-    /// The block's dialect: json-ld, microdata, opengraph, rdfa.
+    /// Superseded by `dialect` and `items`: the dialect as a free word and the
+    /// block as JSON text. A producer fills the typed fields; these two stay
+    /// for readers of documents written before them.
+    #[deprecated]
     #[prost(string, tag="1")]
     pub kind: ::prost::alloc::string::String,
+    #[deprecated]
     #[prost(string, tag="2")]
     pub json: ::prost::alloc::string::String,
+    /// The dialect the block is written in.
+    #[prost(enumeration="StructuredDataKind", tag="3")]
+    pub dialect: i32,
+    /// The things the block describes, in source order. Empty when the block
+    /// did not parse (WARNING_CODE_STRUCTURED_DATA_NOT_DECODED says so).
+    #[prost(message, repeated, tag="4")]
+    pub items: ::prost::alloc::vec::Vec<LinkedDataItem>,
+    /// The vocabularies the block declares for its terms (a JSON-LD @context
+    /// IRI such as "<https://schema.org",> an RDFa vocab), in source order.
+    #[prost(string, repeated, tag="5")]
+    pub contexts: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// The self_ref of the document item that holds the block's own text (the
+    /// script element's text item), when there is one.
+    #[prost(string, optional, tag="6")]
+    pub item_ref: ::core::option::Option<::prost::alloc::string::String>,
+}
+/// LinkedDataItem is one thing a structured data block describes: what it
+/// is, which identifier it has and what the block says about it. It is the
+/// model JSON-LD nodes, microdata items and RDFa subjects share.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LinkedDataItem {
+    /// The item's identifier (a JSON-LD @id, a microdata itemid, an RDFa
+    /// about), when the source gives it one.
+    #[prost(string, optional, tag="1")]
+    pub id: ::core::option::Option<::prost::alloc::string::String>,
+    /// The item's types as the source wrote them (a JSON-LD @type, a
+    /// microdata itemtype, an RDFa typeof): "Article",
+    /// "<https://schema.org/Person".>
+    #[prost(string, repeated, tag="2")]
+    pub types: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// What the block says about the item, in source order.
+    #[prost(message, repeated, tag="3")]
+    pub properties: ::prost::alloc::vec::Vec<LinkedDataProperty>,
+}
+/// LinkedDataProperty is one named property of a LinkedDataItem with every
+/// value the source gives it.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LinkedDataProperty {
+    /// The property's name as the source wrote it ("headline",
+    /// "<https://schema.org/author",> "og:title").
+    #[prost(string, tag="1")]
+    pub name: ::prost::alloc::string::String,
+    /// The property's values, in source order. A property the source states
+    /// with no value (a JSON null) has none.
+    #[prost(message, repeated, tag="2")]
+    pub values: ::prost::alloc::vec::Vec<LinkedDataValue>,
+}
+/// LinkedDataValue is one value of a LinkedDataProperty, in the type the
+/// source gives it.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LinkedDataValue {
+    /// BCP 47 language tag of a text value, when the source states one
+    /// (a JSON-LD @language).
+    #[prost(string, optional, tag="7")]
+    pub language: ::core::option::Option<::prost::alloc::string::String>,
+    /// The datatype the source names for the value (a JSON-LD value object's
+    /// @type, an RDFa datatype), when it names one.
+    #[prost(string, optional, tag="8")]
+    pub datatype: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(oneof="linked_data_value::Kind", tags="1, 2, 3, 4, 5, 6")]
+    pub kind: ::core::option::Option<linked_data_value::Kind>,
+}
+/// Nested message and enum types in `LinkedDataValue`.
+pub mod linked_data_value {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Kind {
+        #[prost(string, tag="1")]
+        Text(::prost::alloc::string::String),
+        /// A number the source writes with a fraction or an exponent.
+        #[prost(double, tag="2")]
+        Number(f64),
+        /// A number the source writes as an integer.
+        #[prost(int64, tag="3")]
+        Integer(i64),
+        #[prost(bool, tag="4")]
+        Boolean(bool),
+        /// A thing described in place.
+        #[prost(message, tag="5")]
+        Item(super::LinkedDataItem),
+        /// A thing named by its identifier alone and described elsewhere (a
+        /// JSON-LD object that holds only @id, a microdata itemref, an RDFa
+        /// resource).
+        #[prost(string, tag="6")]
+        Reference(::prost::alloc::string::String),
+    }
 }
 /// MediaMeta describes the media stream a transcript came from.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -2132,6 +2836,27 @@ pub struct MediaMeta {
     pub speakers: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(string, optional, tag="3")]
     pub codec: ::core::option::Option<::prost::alloc::string::String>,
+    /// The audio stream's sample rate and channel count, as the container
+    /// states them. Unset when the stream was not probed: unknown, not zero.
+    #[prost(uint32, optional, tag="4")]
+    pub sample_rate_hz: ::core::option::Option<u32>,
+    #[prost(uint32, optional, tag="5")]
+    pub channels: ::core::option::Option<u32>,
+    /// Whether the container also holds a video stream. Unset when the
+    /// container was not probed.
+    #[prost(bool, optional, tag="6")]
+    pub has_video: ::core::option::Option<bool>,
+    /// The video stream's codec, when has_video is true and the probe names it.
+    #[prost(string, optional, tag="7")]
+    pub video_codec: ::core::option::Option<::prost::alloc::string::String>,
+    /// The duration the container declares, in the unit of duration_ms.
+    /// duration_ms is what was transcribed; a declared duration that is longer
+    /// means the transcript stops before the media does.
+    #[prost(double, optional, tag="8")]
+    pub declared_duration_ms: ::core::option::Option<f64>,
+    /// The number of tokens the transcription model produced for this media.
+    #[prost(uint64, optional, tag="9")]
+    pub token_count: ::core::option::Option<u64>,
 }
 /// GenerationSource attributes model-generated content to its generation.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -2141,7 +2866,9 @@ pub struct GenerationSource {
     #[prost(string, optional, tag="2")]
     pub endpoint: ::core::option::Option<::prost::alloc::string::String>,
     /// The provider's stop reason, verbatim; a length stop means the content
-    /// is truncated.
+    /// is truncated. This is the raw companion of `stop_reason`: it is kept
+    /// even when stop_reason classifies it, and it is the only carrier when
+    /// the value has no VlmStopReason.
     #[prost(string, optional, tag="3")]
     pub finish_reason: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(uint64, optional, tag="4")]
@@ -2150,6 +2877,66 @@ pub struct GenerationSource {
     pub completion_tokens: ::core::option::Option<u64>,
     #[prost(double, optional, tag="6")]
     pub temperature: ::core::option::Option<f64>,
+    /// Why the generation ended early, when it did; unset when it ran to its
+    /// natural end or the producer does not say.
+    #[prost(enumeration="GenerationTruncation", optional, tag="7")]
+    pub truncation: ::core::option::Option<i32>,
+    /// finish_reason classified the way docling 2.140 classifies a VLM
+    /// response (VlmPrediction.stop_reason). UNSPECIFIED when the producer
+    /// gave no stop reason or one docling has no name for; finish_reason then
+    /// keeps the verbatim value.
+    #[prost(enumeration="VlmStopReason", tag="8")]
+    pub stop_reason: i32,
+}
+/// GenerationTrace is one page of one generative collector's decode: every
+/// step it took on that page, in order, exactly as chosen, the closing
+/// end-of-sequence step included. Steps are numbered document-wide per
+/// collector, so a page's steps run first_step .. first_step + len(steps) - 1
+/// and the pages of one collector tile its whole decode with no gap. The
+/// field numbers 1 to 4 match the Unlimited-OCR collector's PageTokens, and
+/// GenerationStep matches its TokenStep, so that record maps here without
+/// loss.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GenerationTrace {
+    /// The page the steps read, as keyed in Document.pages.
+    #[prost(int32, tag="1")]
+    pub page_no: i32,
+    /// Document-wide index of steps\[0\] within this collector's decode.
+    #[prost(uint64, tag="2")]
+    pub first_step: u64,
+    /// The steps, in decode order.
+    #[prost(message, repeated, tag="3")]
+    pub steps: ::prost::alloc::vec::Vec<GenerationStep>,
+    /// The steps decoded to text, special tokens kept: the model's raw
+    /// output for the page, byte for byte.
+    #[prost(string, tag="4")]
+    pub text: ::prost::alloc::string::String,
+    /// The collector and model that produced the steps.
+    #[prost(message, optional, tag="5")]
+    pub source: ::core::option::Option<CollectorSource>,
+}
+/// GenerationStep is one decode step.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GenerationStep {
+    /// The chosen token id, in the model's own vocabulary.
+    #[prost(uint32, tag="1")]
+    pub token: u32,
+    /// The token's vocabulary entry before byte decoding ("Ġpage").
+    #[prost(string, tag="2")]
+    pub piece: ::prost::alloc::string::String,
+    /// Log-probability of the chosen token under the raw logits.
+    #[prost(float, tag="3")]
+    pub logprob: f32,
+    /// The model's own top token under the raw logits. Equal to token unless
+    /// a decoding rule overrode it.
+    #[prost(uint32, tag="4")]
+    pub model_token: u32,
+    /// Log-probability of the model's top token.
+    #[prost(float, tag="5")]
+    pub model_logprob: f32,
+    /// Which decoding rule, if any, chose the token instead of the model.
+    #[prost(enumeration="GenerationIntervention", tag="6")]
+    pub intervention: i32,
 }
 /// OutlineEntry is one row of the source's own table of contents.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -2165,13 +2952,13 @@ pub struct OutlineEntry {
     pub target: ::core::option::Option<FineRef>,
 }
 /// ChangeRecord is one tracked change the source records.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ChangeRecord {
     /// Stable id within the document, as the source names it.
     #[prost(string, tag="1")]
     pub id: ::prost::alloc::string::String,
     /// The change kind in the source's own vocabulary (insert, delete,
-    /// format), lower-cased.
+    /// format), lower-cased; prefer `kind_enum` when set.
     #[prost(string, tag="2")]
     pub kind: ::prost::alloc::string::String,
     #[prost(string, tag="3")]
@@ -2188,6 +2975,17 @@ pub struct ChangeRecord {
     pub content: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, optional, tag="7")]
     pub timestamp_raw: ::core::option::Option<::prost::alloc::string::String>,
+    /// The change this one supersedes, when the source nests changes (text
+    /// one author inserted and another then deleted). Its id and target are
+    /// unset where the source keeps only its kind, author, time and comment.
+    #[prost(message, optional, boxed, tag="8")]
+    pub successor: ::core::option::Option<::prost::alloc::boxed::Box<ChangeRecord>>,
+    /// The author's comment on the change.
+    #[prost(string, optional, tag="9")]
+    pub comment: ::core::option::Option<::prost::alloc::string::String>,
+    /// Typed change kind when known; unset when unknown (`kind` holds raw).
+    #[prost(enumeration="ChangeKind", optional, tag="10")]
+    pub kind_enum: ::core::option::Option<i32>,
 }
 /// NamedAnchor is one named position the source declares.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -2221,6 +3019,13 @@ pub struct EmailParty {
     pub name: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, tag="2")]
     pub address: ::prost::alloc::string::String,
+    /// The party's address in the mail system's own form when that is not an
+    /// internet address (an Exchange legacy distinguished name), and the
+    /// address type the source names for it ("EX", "SMTP").
+    #[prost(string, optional, tag="3")]
+    pub native_address: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag="4")]
+    pub address_type: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// EmailMeta is the typed message envelope of a mail source.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -2252,6 +3057,21 @@ pub struct EmailMeta {
     pub sent: ::core::option::Option<::prost_types::Timestamp>,
     #[prost(string, optional, tag="11")]
     pub sent_raw: ::core::option::Option<::prost::alloc::string::String>,
+    /// Where replies go, when the message names it apart from `from`.
+    #[prost(message, repeated, tag="12")]
+    pub reply_to: ::prost::alloc::vec::Vec<EmailParty>,
+    /// Who submitted the message, when the message names a sender apart from
+    /// its authors in `from`.
+    #[prost(message, repeated, tag="13")]
+    pub sender: ::prost::alloc::vec::Vec<EmailParty>,
+    /// The delivery instant, with the same _raw twin as `sent`.
+    #[prost(message, optional, tag="14")]
+    pub received: ::core::option::Option<::prost_types::Timestamp>,
+    #[prost(string, optional, tag="15")]
+    pub received_raw: ::core::option::Option<::prost::alloc::string::String>,
+    /// The message's own top-level content type, as its header states it.
+    #[prost(string, optional, tag="16")]
+    pub content_type: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// Hypothesis is one alternate reading a generative engine offered.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -2449,13 +3269,33 @@ pub struct NamedRange {
     pub has_headers: bool,
     #[prost(bool, tag="4")]
     pub has_totals: bool,
-    /// named or database.
+    /// named or database (raw string companion; prefer `kind_enum` when set).
     #[prost(string, optional, tag="5")]
     pub kind: ::core::option::Option<::prost::alloc::string::String>,
     /// The defining expression when the range is a formula rather than a
     /// rectangle; `range` stays unset then.
     #[prost(string, optional, tag="6")]
     pub expression: ::core::option::Option<::prost::alloc::string::String>,
+    /// What the workbook uses the name for, each set only when the source
+    /// says so: a filter's criteria range, a print area, the column or row
+    /// headers to repeat on every printed page, and whether the name is hidden
+    /// from the user.
+    #[prost(bool, tag="7")]
+    pub filter_criteria: bool,
+    #[prost(bool, tag="8")]
+    pub print_area: bool,
+    #[prost(bool, tag="9")]
+    pub repeat_columns: bool,
+    #[prost(bool, tag="10")]
+    pub repeat_rows: bool,
+    #[prost(bool, tag="11")]
+    pub hidden: bool,
+    /// True when a database range keeps an auto filter on its header row.
+    #[prost(bool, tag="12")]
+    pub auto_filter: bool,
+    /// Typed range kind when known; unset when unknown (`kind` holds raw).
+    #[prost(enumeration="NamedRangeKind", optional, tag="13")]
+    pub kind_enum: ::core::option::Option<i32>,
 }
 /// PivotSpec is one pivot table definition.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -2506,6 +3346,20 @@ pub struct RecordLayoutMeta {
     /// Rows the producer's row cap dropped; zero means the table is complete.
     #[prost(uint64, optional, tag="6")]
     pub rows_truncated: ::core::option::Option<u64>,
+    /// The name of the record schema the table was decoded with (a copybook's
+    /// 01-level name).
+    #[prost(string, optional, tag="7")]
+    pub schema_name: ::core::option::Option<::prost::alloc::string::String>,
+    /// For a file that mixes record types: the selector value of the records
+    /// this table holds.
+    #[prost(string, optional, tag="8")]
+    pub selector: ::core::option::Option<::prost::alloc::string::String>,
+    /// How many records this table holds, before any row cap.
+    #[prost(uint64, optional, tag="9")]
+    pub rows: ::core::option::Option<u64>,
+    /// What the caller supplied the layout as.
+    #[prost(enumeration="RecordLayoutSource", tag="10")]
+    pub layout_source: i32,
 }
 /// BarcodeAnnotation is one decoded machine-readable code payload.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -2519,6 +3373,363 @@ pub struct BarcodeAnnotation {
     /// The decoding engine.
     #[prost(string, tag="3")]
     pub provenance: ::prost::alloc::string::String,
+}
+/// SlideMeta carries a presentation slide's own attributes.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SlideMeta {
+    /// The slide's layout as the source identifies it: the authoring
+    /// application's own layout number, and the layout's name where the source
+    /// names its layouts. Zero is a real layout number, so it is
+    /// presence-tracked.
+    #[prost(int32, optional, tag="1")]
+    pub layout_id: ::core::option::Option<i32>,
+    #[prost(string, optional, tag="2")]
+    pub layout_name: ::core::option::Option<::prost::alloc::string::String>,
+    /// The master page the slide is based on.
+    #[prost(string, optional, tag="3")]
+    pub master_page_name: ::core::option::Option<::prost::alloc::string::String>,
+}
+/// SpineItemMeta carries what an EPUB package says about one spine item.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SpineItemMeta {
+    /// The manifest item the spine entry names, and that item's media type.
+    #[prost(string, tag="1")]
+    pub idref: ::prost::alloc::string::String,
+    #[prost(string, tag="2")]
+    pub media_type: ::prost::alloc::string::String,
+    /// False when the package marks the item as outside the linear reading
+    /// order.
+    #[prost(bool, tag="3")]
+    pub linear: bool,
+    /// The item's position in the spine, from zero.
+    #[prost(uint32, tag="4")]
+    pub spine_index: u32,
+    /// The manifest item's properties, as written ("nav", "scripted").
+    #[prost(string, repeated, tag="5")]
+    pub properties: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// The media overlay document that narrates this item, and its cues.
+    #[prost(string, optional, tag="6")]
+    pub overlay_href: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(message, repeated, tag="7")]
+    pub overlay_cues: ::prost::alloc::vec::Vec<MediaOverlayCue>,
+}
+/// MediaOverlayCue pairs one stretch of an EPUB's text with the audio clip
+/// that narrates it.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MediaOverlayCue {
+    /// The text fragment and the audio file, as the overlay references them.
+    #[prost(string, tag="1")]
+    pub text_href: ::prost::alloc::string::String,
+    #[prost(string, tag="2")]
+    pub audio_href: ::prost::alloc::string::String,
+    /// The clip's start and end in the audio file, in seconds. Unset when the
+    /// overlay's clock value does not parse; zero is a real start.
+    #[prost(double, optional, tag="3")]
+    pub start_seconds: ::core::option::Option<f64>,
+    #[prost(double, optional, tag="4")]
+    pub end_seconds: ::core::option::Option<f64>,
+    /// The cue's own id in the overlay document.
+    #[prost(string, optional, tag="5")]
+    pub id: ::core::option::Option<::prost::alloc::string::String>,
+}
+/// WarningCode names what a CollectorWarning reports, so a consumer can count
+/// or act on one kind of loss without matching message text. A warning is
+/// never a failure: the parse stands, and the code says what is missing from
+/// it or how it was produced. A warning with no typed meaning keeps
+/// WARNING_CODE_UNSPECIFIED and its words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum WarningCode {
+    Unspecified = 0,
+    // -- Another path produced the document ------------------------------
+
+    /// A collector that was planned for this document failed, and another path
+    /// produced the body in its place (the PDF inspector failing, with the
+    /// in-process CV path reading the document instead). The document is
+    /// complete as that other path reads it; what only the failed collector
+    /// would have supplied is absent.
+    CollectorFallback = 1,
+    /// The PDF inspector classified the document (scanned, mixed, damaged
+    /// text layer) and the in-process CV path read it instead of the
+    /// inspector's own extraction. A routing decision, not a loss.
+    RoutedToCv = 2,
+    /// The request asked for the text layer as it is (pipeline NATIVE) and got
+    /// it, although the inspector's classification says recognition would
+    /// have read more. No layout, OCR or table-structure model ran.
+    TextLayerTakenAsIs = 3,
+    /// An option the request set does not apply to this input (form fields
+    /// asked of a file that is not a PDF) and had no effect.
+    OptionNotApplicable = 4,
+    // -- A pass that did not run -----------------------------------------
+
+    /// This deployment runs without the layout model, so no region of the
+    /// document carries a model-assigned label: no tables, pictures, headings
+    /// or formulas were told apart from plain text.
+    LayoutPassDisabled = 10,
+    /// This deployment runs without the table-structure model: table cells
+    /// come from line geometry alone.
+    TableStructurePassDisabled = 11,
+    /// This deployment runs without the figure classifier: pictures carry no
+    /// class.
+    FigureClassificationPassDisabled = 12,
+    /// No configured PDF backend can read form fields, so the document's
+    /// AcroForm widgets, if it has any, are absent. Different from a document
+    /// without a form, which raises nothing.
+    FormFieldsUnsupported = 13,
+    /// A PDF backend that reads form fields failed while reading this
+    /// document's; its widgets, if it has any, are absent.
+    FormFieldsUnreadable = 14,
+    // -- PDF backends ----------------------------------------------------
+
+    /// The PDF backend said it skipped or repaired content on page_no while
+    /// reading it (a damaged content stream, an object it could not decode).
+    /// The page holds what the backend could read.
+    BackendContentSkipped = 20,
+    /// The totals in the PDF backend's trailer do not match what arrived:
+    /// items were lost between the backend and this document.
+    BackendCountMismatch = 21,
+    /// A PDF backend configured for the consensus vote could not open the
+    /// document, or was taken out of the vote after repeated page failures.
+    /// Pages were decided by the backends that remained.
+    ConsensusBackendFailed = 22,
+    /// The backends configured for the consensus vote disagree on how many
+    /// pages the document has.
+    ConsensusPageCountDisagreement = 23,
+    /// page_no was decided by fewer backends than the vote was configured
+    /// with; with one backend left it is that backend's reading, unvoted.
+    ConsensusPageUndervoted = 24,
+    // -- Pages -----------------------------------------------------------
+
+    /// page_no was sent to a model service and no answer for it came back
+    /// before the stream ended. The page has no items from that service.
+    PageUnanswered = 30,
+    /// The model answered for page_no, but its output could not be mapped
+    /// into document items. The page has no items from that answer.
+    PageOutputUnmapped = 31,
+    /// The model returned nothing at all for page_no.
+    PageEmptyResponse = 32,
+    /// A model pass over page_no did not finish (one of several passes a
+    /// model makes over a page); the page holds what the finished passes
+    /// read.
+    PagePassIncomplete = 33,
+    /// The page image the request asked for could not be rendered for
+    /// page_no: Document.pages\[page_no\].image is absent.
+    PagePreviewFailed = 34,
+    /// The picture regions of page_no were to be recognized from a sharper
+    /// render of the page; that render failed, and they were recognized from
+    /// the page raster at its lower resolution.
+    PictureOcrAtPageResolution = 35,
+    /// An image crop that enrichment (code, formula, picture or chart
+    /// reading) needed could not be rendered, for page_no or for item_ref;
+    /// the item was enriched from its text alone, or not at all.
+    EnrichmentCropMissing = 36,
+    /// A page render handed to the in-process models could not be decoded or
+    /// was over the size cap; page_no was not read by them.
+    PageRenderUnreadable = 37,
+    /// The model call for page_no failed (the endpoint refused it, timed out
+    /// or returned an error), so there is no model output for the page at
+    /// all. The page has no items from that service.
+    PageModelCallFailed = 38,
+    // -- Items -----------------------------------------------------------
+
+    /// The table-structure model stopped before the end of the table at
+    /// item_ref. Cells past the cut-off were placed by line geometry, not by
+    /// the model.
+    TableStructureTruncated = 40,
+    /// The table at item_ref has more cells than the model service returned a
+    /// grid for; its grid is absent or partial.
+    TableGridOmitted = 41,
+    /// A second reader's cells for the sheet at item_ref were incomplete (its
+    /// stream failed, or it could not read the sheet), so they were not
+    /// adopted: the sheet keeps the first reader's cells.
+    SheetCellsNotAdopted = 42,
+    /// The payload behind item_ref was longer than the text kept from it:
+    /// bytes_kept of bytes_total. The item's text is the kept prefix and
+    /// nothing else.
+    PayloadTruncated = 43,
+    /// The payload behind item_ref is stored in an encoding that was not
+    /// decoded (a compressed HTTP body); the item carries no text from it.
+    PayloadNotDecoded = 44,
+    /// Pictures the source or model referred to carry no image bytes (on
+    /// page_no or at item_ref).
+    PictureImagesSkipped = 45,
+    /// An enrichment result for item_ref could not be applied to it (the item
+    /// it names is not in the document, or its kind does not take the
+    /// annotation); the result is not in the document.
+    EnrichmentNotApplied = 46,
+    /// A structured data block embedded in the source (JSON-LD) does not
+    /// parse, so the document carries no items for it. The block's own text
+    /// is still in the document, at item_ref.
+    StructuredDataNotDecoded = 47,
+    // -- Streams and archives --------------------------------------------
+
+    /// A collector's stream ended before the collector said it was complete.
+    /// The document holds what arrived; what the collector had not yet sent
+    /// is absent.
+    CollectorStreamIncomplete = 50,
+    /// An archive lost its record framing after bytes_kept bytes; the records
+    /// before that point are in the document and the rest is absent.
+    ArchiveTruncated = 51,
+    /// What a collector's trailer says it produced does not match what
+    /// arrived from it.
+    CollectorCountMismatch = 52,
+    /// On a streamed parse, the event that reconciles the streamed pages with
+    /// the repaired whole document could not be produced. The pages already
+    /// sent stand unrepaired.
+    RepairEventSkipped = 53,
+    // -- What a collector reports about its source -----------------------
+    //
+    // A collector that carries its own warning codes on its service contract
+    // maps each to the value below that says what a consumer can rely on; the
+    // collector's exact finding stays in the message.
+
+    /// The source holds a construct the collector has no mapping for. Its text
+    /// is in the document; its structure is not.
+    SourceConstructUnmapped = 60,
+    /// A reference inside the source points at nothing the source holds (a
+    /// dangling id, a manifest entry with no file, an entity with no
+    /// declaration). The referring content is in the document; the link is
+    /// not.
+    SourceReferenceUnresolved = 61,
+    /// A part of the source was left out by rule: an external resource the
+    /// collector does not fetch, an archive member of a kind it does not read,
+    /// an obfuscated or nested resource. Nothing of that part is in the
+    /// document.
+    SourcePartIgnored = 62,
+    /// Bytes that are not valid in the source's encoding were replaced; the
+    /// text around them is intact.
+    SourceEncodingSubstitution = 63,
+    /// The source's text was repaired before it was read, so an offset into
+    /// the document's text need not match an offset into the source's bytes.
+    SourceTextRepaired = 64,
+    /// The source's metadata could not be read, in whole or in part; the
+    /// content is unaffected.
+    SourceMetadataUnreadable = 65,
+    /// The source breaks its own format and the collector recovered; the
+    /// document holds the collector's best reading of the broken part.
+    SourceStructureMalformed = 66,
+    /// The collector stopped at one of its own limits (a record or row cap);
+    /// the document holds the content up to the limit and nothing after it.
+    SourceContentTruncated = 67,
+    /// The source ends before its own structure says it should (a partial
+    /// trailing record, a file shorter than its declared layout). What was
+    /// complete is in the document.
+    SourceInputIncomplete = 68,
+    /// The collector failed part way through reading one part of the source
+    /// (a shape, a cell, an embedded object) and went on with the next. What
+    /// it had read of that part is in the document and the rest of the part
+    /// is absent; item_ref, cell or page_no names the part where the
+    /// collector knows it. Unlike SOURCE_CONTENT_TRUNCATED no limit was
+    /// reached: the content after the part is in the document.
+    SourcePartReadFailed = 69,
+}
+impl WarningCode {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "WARNING_CODE_UNSPECIFIED",
+            Self::CollectorFallback => "WARNING_CODE_COLLECTOR_FALLBACK",
+            Self::RoutedToCv => "WARNING_CODE_ROUTED_TO_CV",
+            Self::TextLayerTakenAsIs => "WARNING_CODE_TEXT_LAYER_TAKEN_AS_IS",
+            Self::OptionNotApplicable => "WARNING_CODE_OPTION_NOT_APPLICABLE",
+            Self::LayoutPassDisabled => "WARNING_CODE_LAYOUT_PASS_DISABLED",
+            Self::TableStructurePassDisabled => "WARNING_CODE_TABLE_STRUCTURE_PASS_DISABLED",
+            Self::FigureClassificationPassDisabled => "WARNING_CODE_FIGURE_CLASSIFICATION_PASS_DISABLED",
+            Self::FormFieldsUnsupported => "WARNING_CODE_FORM_FIELDS_UNSUPPORTED",
+            Self::FormFieldsUnreadable => "WARNING_CODE_FORM_FIELDS_UNREADABLE",
+            Self::BackendContentSkipped => "WARNING_CODE_BACKEND_CONTENT_SKIPPED",
+            Self::BackendCountMismatch => "WARNING_CODE_BACKEND_COUNT_MISMATCH",
+            Self::ConsensusBackendFailed => "WARNING_CODE_CONSENSUS_BACKEND_FAILED",
+            Self::ConsensusPageCountDisagreement => "WARNING_CODE_CONSENSUS_PAGE_COUNT_DISAGREEMENT",
+            Self::ConsensusPageUndervoted => "WARNING_CODE_CONSENSUS_PAGE_UNDERVOTED",
+            Self::PageUnanswered => "WARNING_CODE_PAGE_UNANSWERED",
+            Self::PageOutputUnmapped => "WARNING_CODE_PAGE_OUTPUT_UNMAPPED",
+            Self::PageEmptyResponse => "WARNING_CODE_PAGE_EMPTY_RESPONSE",
+            Self::PagePassIncomplete => "WARNING_CODE_PAGE_PASS_INCOMPLETE",
+            Self::PagePreviewFailed => "WARNING_CODE_PAGE_PREVIEW_FAILED",
+            Self::PictureOcrAtPageResolution => "WARNING_CODE_PICTURE_OCR_AT_PAGE_RESOLUTION",
+            Self::EnrichmentCropMissing => "WARNING_CODE_ENRICHMENT_CROP_MISSING",
+            Self::PageRenderUnreadable => "WARNING_CODE_PAGE_RENDER_UNREADABLE",
+            Self::PageModelCallFailed => "WARNING_CODE_PAGE_MODEL_CALL_FAILED",
+            Self::TableStructureTruncated => "WARNING_CODE_TABLE_STRUCTURE_TRUNCATED",
+            Self::TableGridOmitted => "WARNING_CODE_TABLE_GRID_OMITTED",
+            Self::SheetCellsNotAdopted => "WARNING_CODE_SHEET_CELLS_NOT_ADOPTED",
+            Self::PayloadTruncated => "WARNING_CODE_PAYLOAD_TRUNCATED",
+            Self::PayloadNotDecoded => "WARNING_CODE_PAYLOAD_NOT_DECODED",
+            Self::PictureImagesSkipped => "WARNING_CODE_PICTURE_IMAGES_SKIPPED",
+            Self::EnrichmentNotApplied => "WARNING_CODE_ENRICHMENT_NOT_APPLIED",
+            Self::StructuredDataNotDecoded => "WARNING_CODE_STRUCTURED_DATA_NOT_DECODED",
+            Self::CollectorStreamIncomplete => "WARNING_CODE_COLLECTOR_STREAM_INCOMPLETE",
+            Self::ArchiveTruncated => "WARNING_CODE_ARCHIVE_TRUNCATED",
+            Self::CollectorCountMismatch => "WARNING_CODE_COLLECTOR_COUNT_MISMATCH",
+            Self::RepairEventSkipped => "WARNING_CODE_REPAIR_EVENT_SKIPPED",
+            Self::SourceConstructUnmapped => "WARNING_CODE_SOURCE_CONSTRUCT_UNMAPPED",
+            Self::SourceReferenceUnresolved => "WARNING_CODE_SOURCE_REFERENCE_UNRESOLVED",
+            Self::SourcePartIgnored => "WARNING_CODE_SOURCE_PART_IGNORED",
+            Self::SourceEncodingSubstitution => "WARNING_CODE_SOURCE_ENCODING_SUBSTITUTION",
+            Self::SourceTextRepaired => "WARNING_CODE_SOURCE_TEXT_REPAIRED",
+            Self::SourceMetadataUnreadable => "WARNING_CODE_SOURCE_METADATA_UNREADABLE",
+            Self::SourceStructureMalformed => "WARNING_CODE_SOURCE_STRUCTURE_MALFORMED",
+            Self::SourceContentTruncated => "WARNING_CODE_SOURCE_CONTENT_TRUNCATED",
+            Self::SourceInputIncomplete => "WARNING_CODE_SOURCE_INPUT_INCOMPLETE",
+            Self::SourcePartReadFailed => "WARNING_CODE_SOURCE_PART_READ_FAILED",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "WARNING_CODE_UNSPECIFIED" => Some(Self::Unspecified),
+            "WARNING_CODE_COLLECTOR_FALLBACK" => Some(Self::CollectorFallback),
+            "WARNING_CODE_ROUTED_TO_CV" => Some(Self::RoutedToCv),
+            "WARNING_CODE_TEXT_LAYER_TAKEN_AS_IS" => Some(Self::TextLayerTakenAsIs),
+            "WARNING_CODE_OPTION_NOT_APPLICABLE" => Some(Self::OptionNotApplicable),
+            "WARNING_CODE_LAYOUT_PASS_DISABLED" => Some(Self::LayoutPassDisabled),
+            "WARNING_CODE_TABLE_STRUCTURE_PASS_DISABLED" => Some(Self::TableStructurePassDisabled),
+            "WARNING_CODE_FIGURE_CLASSIFICATION_PASS_DISABLED" => Some(Self::FigureClassificationPassDisabled),
+            "WARNING_CODE_FORM_FIELDS_UNSUPPORTED" => Some(Self::FormFieldsUnsupported),
+            "WARNING_CODE_FORM_FIELDS_UNREADABLE" => Some(Self::FormFieldsUnreadable),
+            "WARNING_CODE_BACKEND_CONTENT_SKIPPED" => Some(Self::BackendContentSkipped),
+            "WARNING_CODE_BACKEND_COUNT_MISMATCH" => Some(Self::BackendCountMismatch),
+            "WARNING_CODE_CONSENSUS_BACKEND_FAILED" => Some(Self::ConsensusBackendFailed),
+            "WARNING_CODE_CONSENSUS_PAGE_COUNT_DISAGREEMENT" => Some(Self::ConsensusPageCountDisagreement),
+            "WARNING_CODE_CONSENSUS_PAGE_UNDERVOTED" => Some(Self::ConsensusPageUndervoted),
+            "WARNING_CODE_PAGE_UNANSWERED" => Some(Self::PageUnanswered),
+            "WARNING_CODE_PAGE_OUTPUT_UNMAPPED" => Some(Self::PageOutputUnmapped),
+            "WARNING_CODE_PAGE_EMPTY_RESPONSE" => Some(Self::PageEmptyResponse),
+            "WARNING_CODE_PAGE_PASS_INCOMPLETE" => Some(Self::PagePassIncomplete),
+            "WARNING_CODE_PAGE_PREVIEW_FAILED" => Some(Self::PagePreviewFailed),
+            "WARNING_CODE_PICTURE_OCR_AT_PAGE_RESOLUTION" => Some(Self::PictureOcrAtPageResolution),
+            "WARNING_CODE_ENRICHMENT_CROP_MISSING" => Some(Self::EnrichmentCropMissing),
+            "WARNING_CODE_PAGE_RENDER_UNREADABLE" => Some(Self::PageRenderUnreadable),
+            "WARNING_CODE_PAGE_MODEL_CALL_FAILED" => Some(Self::PageModelCallFailed),
+            "WARNING_CODE_TABLE_STRUCTURE_TRUNCATED" => Some(Self::TableStructureTruncated),
+            "WARNING_CODE_TABLE_GRID_OMITTED" => Some(Self::TableGridOmitted),
+            "WARNING_CODE_SHEET_CELLS_NOT_ADOPTED" => Some(Self::SheetCellsNotAdopted),
+            "WARNING_CODE_PAYLOAD_TRUNCATED" => Some(Self::PayloadTruncated),
+            "WARNING_CODE_PAYLOAD_NOT_DECODED" => Some(Self::PayloadNotDecoded),
+            "WARNING_CODE_PICTURE_IMAGES_SKIPPED" => Some(Self::PictureImagesSkipped),
+            "WARNING_CODE_ENRICHMENT_NOT_APPLIED" => Some(Self::EnrichmentNotApplied),
+            "WARNING_CODE_STRUCTURED_DATA_NOT_DECODED" => Some(Self::StructuredDataNotDecoded),
+            "WARNING_CODE_COLLECTOR_STREAM_INCOMPLETE" => Some(Self::CollectorStreamIncomplete),
+            "WARNING_CODE_ARCHIVE_TRUNCATED" => Some(Self::ArchiveTruncated),
+            "WARNING_CODE_COLLECTOR_COUNT_MISMATCH" => Some(Self::CollectorCountMismatch),
+            "WARNING_CODE_REPAIR_EVENT_SKIPPED" => Some(Self::RepairEventSkipped),
+            "WARNING_CODE_SOURCE_CONSTRUCT_UNMAPPED" => Some(Self::SourceConstructUnmapped),
+            "WARNING_CODE_SOURCE_REFERENCE_UNRESOLVED" => Some(Self::SourceReferenceUnresolved),
+            "WARNING_CODE_SOURCE_PART_IGNORED" => Some(Self::SourcePartIgnored),
+            "WARNING_CODE_SOURCE_ENCODING_SUBSTITUTION" => Some(Self::SourceEncodingSubstitution),
+            "WARNING_CODE_SOURCE_TEXT_REPAIRED" => Some(Self::SourceTextRepaired),
+            "WARNING_CODE_SOURCE_METADATA_UNREADABLE" => Some(Self::SourceMetadataUnreadable),
+            "WARNING_CODE_SOURCE_STRUCTURE_MALFORMED" => Some(Self::SourceStructureMalformed),
+            "WARNING_CODE_SOURCE_CONTENT_TRUNCATED" => Some(Self::SourceContentTruncated),
+            "WARNING_CODE_SOURCE_INPUT_INCOMPLETE" => Some(Self::SourceInputIncomplete),
+            "WARNING_CODE_SOURCE_PART_READ_FAILED" => Some(Self::SourcePartReadFailed),
+            _ => None,
+        }
+    }
 }
 /// ContentLayer defines the semantic layer where content appears in the document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
@@ -2651,6 +3862,24 @@ pub enum DocItemLabel {
     FieldValue = 28,
     FieldHint = 29,
     Marker = 30,
+    /// The ones below have no upstream name. Producers put them on the item
+    /// type a consumer that does not know them still reads sensibly, and the
+    /// canonical renderer writes the nearest upstream label.
+    /// A stamp or seal impression; carried on a PictureItem, rendered as
+    /// "picture".
+    Seal = 31,
+    /// Marginal or sidebar text set apart from the body flow; carried on a
+    /// TextItem, rendered as "text".
+    Aside = 32,
+    /// An algorithm or pseudocode listing; carried on a CodeItem (or a
+    /// TextItem), rendered as "code".
+    Algorithm = 33,
+    /// A block quotation; carried on a TextItem, rendered as "text".
+    Quote = 34,
+    /// Time-aligned media transcript (schema 1.12, upstream tag 31; deviated
+    /// to 35 here because 31..34 are occupied by SEAL..QUOTE). Set label_raw
+    /// = "track".
+    Track = 35,
 }
 impl DocItemLabel {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -2690,6 +3919,11 @@ impl DocItemLabel {
             Self::FieldValue => "DOC_ITEM_LABEL_FIELD_VALUE",
             Self::FieldHint => "DOC_ITEM_LABEL_FIELD_HINT",
             Self::Marker => "DOC_ITEM_LABEL_MARKER",
+            Self::Seal => "DOC_ITEM_LABEL_SEAL",
+            Self::Aside => "DOC_ITEM_LABEL_ASIDE",
+            Self::Algorithm => "DOC_ITEM_LABEL_ALGORITHM",
+            Self::Quote => "DOC_ITEM_LABEL_QUOTE",
+            Self::Track => "DOC_ITEM_LABEL_TRACK",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -2726,6 +3960,11 @@ impl DocItemLabel {
             "DOC_ITEM_LABEL_FIELD_VALUE" => Some(Self::FieldValue),
             "DOC_ITEM_LABEL_FIELD_HINT" => Some(Self::FieldHint),
             "DOC_ITEM_LABEL_MARKER" => Some(Self::Marker),
+            "DOC_ITEM_LABEL_SEAL" => Some(Self::Seal),
+            "DOC_ITEM_LABEL_ASIDE" => Some(Self::Aside),
+            "DOC_ITEM_LABEL_ALGORITHM" => Some(Self::Algorithm),
+            "DOC_ITEM_LABEL_QUOTE" => Some(Self::Quote),
+            "DOC_ITEM_LABEL_TRACK" => Some(Self::Track),
             _ => None,
         }
     }
@@ -3800,6 +5039,175 @@ impl HumanLanguageLabel {
         }
     }
 }
+/// AdmonitionKind classifies callout blocks across Confluence and markup inputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum AdmonitionKind {
+    Unspecified = 0,
+    Info = 1,
+    Warning = 2,
+    Note = 3,
+    Tip = 4,
+    Important = 5,
+    Caution = 6,
+}
+impl AdmonitionKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "ADMONITION_KIND_UNSPECIFIED",
+            Self::Info => "ADMONITION_KIND_INFO",
+            Self::Warning => "ADMONITION_KIND_WARNING",
+            Self::Note => "ADMONITION_KIND_NOTE",
+            Self::Tip => "ADMONITION_KIND_TIP",
+            Self::Important => "ADMONITION_KIND_IMPORTANT",
+            Self::Caution => "ADMONITION_KIND_CAUTION",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "ADMONITION_KIND_UNSPECIFIED" => Some(Self::Unspecified),
+            "ADMONITION_KIND_INFO" => Some(Self::Info),
+            "ADMONITION_KIND_WARNING" => Some(Self::Warning),
+            "ADMONITION_KIND_NOTE" => Some(Self::Note),
+            "ADMONITION_KIND_TIP" => Some(Self::Tip),
+            "ADMONITION_KIND_IMPORTANT" => Some(Self::Important),
+            "ADMONITION_KIND_CAUTION" => Some(Self::Caution),
+            _ => None,
+        }
+    }
+}
+/// Closed MIME types accepted by docling-core MediaRef (MEDIA_EXTENSIONS).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum MediaMimeType {
+    Unspecified = 0,
+    /// audio/mpeg
+    Mp3 = 1,
+    /// audio/mp4
+    M4a = 2,
+    /// audio/aac
+    Aac = 3,
+    /// audio/ogg
+    Ogg = 4,
+    /// audio/wav
+    Wav = 5,
+    /// audio/flac
+    Flac = 6,
+    /// audio/x-ms-wma
+    Wma = 7,
+    /// audio/x-aiff
+    Aiff = 8,
+    /// video/mp4
+    Mp4 = 9,
+    /// video/webm
+    Webm = 10,
+    /// video/x-matroska
+    Mkv = 11,
+    /// video/quicktime
+    Mov = 12,
+    /// video/x-m4v
+    M4v = 13,
+    /// video/x-ms-wmv
+    Wmv = 14,
+    /// video/x-ms-asf
+    Asf = 15,
+    /// video/x-msvideo
+    Avi = 16,
+    /// video/mpeg
+    Mpg = 17,
+    /// video/x-flv
+    Flv = 18,
+}
+impl MediaMimeType {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "MEDIA_MIME_TYPE_UNSPECIFIED",
+            Self::Mp3 => "MEDIA_MIME_TYPE_MP3",
+            Self::M4a => "MEDIA_MIME_TYPE_M4A",
+            Self::Aac => "MEDIA_MIME_TYPE_AAC",
+            Self::Ogg => "MEDIA_MIME_TYPE_OGG",
+            Self::Wav => "MEDIA_MIME_TYPE_WAV",
+            Self::Flac => "MEDIA_MIME_TYPE_FLAC",
+            Self::Wma => "MEDIA_MIME_TYPE_WMA",
+            Self::Aiff => "MEDIA_MIME_TYPE_AIFF",
+            Self::Mp4 => "MEDIA_MIME_TYPE_MP4",
+            Self::Webm => "MEDIA_MIME_TYPE_WEBM",
+            Self::Mkv => "MEDIA_MIME_TYPE_MKV",
+            Self::Mov => "MEDIA_MIME_TYPE_MOV",
+            Self::M4v => "MEDIA_MIME_TYPE_M4V",
+            Self::Wmv => "MEDIA_MIME_TYPE_WMV",
+            Self::Asf => "MEDIA_MIME_TYPE_ASF",
+            Self::Avi => "MEDIA_MIME_TYPE_AVI",
+            Self::Mpg => "MEDIA_MIME_TYPE_MPG",
+            Self::Flv => "MEDIA_MIME_TYPE_FLV",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "MEDIA_MIME_TYPE_UNSPECIFIED" => Some(Self::Unspecified),
+            "MEDIA_MIME_TYPE_MP3" => Some(Self::Mp3),
+            "MEDIA_MIME_TYPE_M4A" => Some(Self::M4a),
+            "MEDIA_MIME_TYPE_AAC" => Some(Self::Aac),
+            "MEDIA_MIME_TYPE_OGG" => Some(Self::Ogg),
+            "MEDIA_MIME_TYPE_WAV" => Some(Self::Wav),
+            "MEDIA_MIME_TYPE_FLAC" => Some(Self::Flac),
+            "MEDIA_MIME_TYPE_WMA" => Some(Self::Wma),
+            "MEDIA_MIME_TYPE_AIFF" => Some(Self::Aiff),
+            "MEDIA_MIME_TYPE_MP4" => Some(Self::Mp4),
+            "MEDIA_MIME_TYPE_WEBM" => Some(Self::Webm),
+            "MEDIA_MIME_TYPE_MKV" => Some(Self::Mkv),
+            "MEDIA_MIME_TYPE_MOV" => Some(Self::Mov),
+            "MEDIA_MIME_TYPE_M4V" => Some(Self::M4v),
+            "MEDIA_MIME_TYPE_WMV" => Some(Self::Wmv),
+            "MEDIA_MIME_TYPE_ASF" => Some(Self::Asf),
+            "MEDIA_MIME_TYPE_AVI" => Some(Self::Avi),
+            "MEDIA_MIME_TYPE_MPG" => Some(Self::Mpg),
+            "MEDIA_MIME_TYPE_FLV" => Some(Self::Flv),
+            _ => None,
+        }
+    }
+}
+/// TableKind tells a table the collector built from the source's data from
+/// one the source itself lays out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum TableKind {
+    /// A table as the source lays it out.
+    Unspecified = 0,
+    /// One row per XBRL fact, built by the collector from the facts of an
+    /// XBRL instance.
+    XbrlFacts = 1,
+}
+impl TableKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "TABLE_KIND_UNSPECIFIED",
+            Self::XbrlFacts => "TABLE_KIND_XBRL_FACTS",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "TABLE_KIND_UNSPECIFIED" => Some(Self::Unspecified),
+            "TABLE_KIND_XBRL_FACTS" => Some(Self::XbrlFacts),
+            _ => None,
+        }
+    }
+}
 /// GraphCellLabel defines the role of a cell in a key-value graph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -3917,6 +5325,191 @@ impl ReferenceKind {
         }
     }
 }
+/// TitleKind names what a TitleVariant is to the main title. The values
+/// follow the EPUB 3 title-type vocabulary, which JATS (subtitle, alt-title)
+/// and MODS (titleInfo type) map onto.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum TitleKind {
+    Unspecified = 0,
+    Subtitle = 1,
+    /// A shortened form of the title (a running head, an abbreviated title).
+    Short = 2,
+    /// The title of the series or collection the document belongs to.
+    Collection = 3,
+    /// The designation of this edition ("Second edition").
+    Edition = 4,
+    /// The complete title: main title, subtitle and the rest in one string.
+    Expanded = 5,
+    /// Any other kind; kind_raw holds the source's own word.
+    Other = 6,
+}
+impl TitleKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "TITLE_KIND_UNSPECIFIED",
+            Self::Subtitle => "TITLE_KIND_SUBTITLE",
+            Self::Short => "TITLE_KIND_SHORT",
+            Self::Collection => "TITLE_KIND_COLLECTION",
+            Self::Edition => "TITLE_KIND_EDITION",
+            Self::Expanded => "TITLE_KIND_EXPANDED",
+            Self::Other => "TITLE_KIND_OTHER",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "TITLE_KIND_UNSPECIFIED" => Some(Self::Unspecified),
+            "TITLE_KIND_SUBTITLE" => Some(Self::Subtitle),
+            "TITLE_KIND_SHORT" => Some(Self::Short),
+            "TITLE_KIND_COLLECTION" => Some(Self::Collection),
+            "TITLE_KIND_EDITION" => Some(Self::Edition),
+            "TITLE_KIND_EXPANDED" => Some(Self::Expanded),
+            "TITLE_KIND_OTHER" => Some(Self::Other),
+            _ => None,
+        }
+    }
+}
+/// DublinCoreElement is one of the fifteen elements of the Dublin Core
+/// Metadata Element Set, version 1.1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum DublinCoreElement {
+    Unspecified = 0,
+    Contributor = 1,
+    Coverage = 2,
+    Creator = 3,
+    Date = 4,
+    Description = 5,
+    Format = 6,
+    Identifier = 7,
+    Language = 8,
+    Publisher = 9,
+    Relation = 10,
+    Rights = 11,
+    Source = 12,
+    Subject = 13,
+    Title = 14,
+    Type = 15,
+}
+impl DublinCoreElement {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "DUBLIN_CORE_ELEMENT_UNSPECIFIED",
+            Self::Contributor => "DUBLIN_CORE_ELEMENT_CONTRIBUTOR",
+            Self::Coverage => "DUBLIN_CORE_ELEMENT_COVERAGE",
+            Self::Creator => "DUBLIN_CORE_ELEMENT_CREATOR",
+            Self::Date => "DUBLIN_CORE_ELEMENT_DATE",
+            Self::Description => "DUBLIN_CORE_ELEMENT_DESCRIPTION",
+            Self::Format => "DUBLIN_CORE_ELEMENT_FORMAT",
+            Self::Identifier => "DUBLIN_CORE_ELEMENT_IDENTIFIER",
+            Self::Language => "DUBLIN_CORE_ELEMENT_LANGUAGE",
+            Self::Publisher => "DUBLIN_CORE_ELEMENT_PUBLISHER",
+            Self::Relation => "DUBLIN_CORE_ELEMENT_RELATION",
+            Self::Rights => "DUBLIN_CORE_ELEMENT_RIGHTS",
+            Self::Source => "DUBLIN_CORE_ELEMENT_SOURCE",
+            Self::Subject => "DUBLIN_CORE_ELEMENT_SUBJECT",
+            Self::Title => "DUBLIN_CORE_ELEMENT_TITLE",
+            Self::Type => "DUBLIN_CORE_ELEMENT_TYPE",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "DUBLIN_CORE_ELEMENT_UNSPECIFIED" => Some(Self::Unspecified),
+            "DUBLIN_CORE_ELEMENT_CONTRIBUTOR" => Some(Self::Contributor),
+            "DUBLIN_CORE_ELEMENT_COVERAGE" => Some(Self::Coverage),
+            "DUBLIN_CORE_ELEMENT_CREATOR" => Some(Self::Creator),
+            "DUBLIN_CORE_ELEMENT_DATE" => Some(Self::Date),
+            "DUBLIN_CORE_ELEMENT_DESCRIPTION" => Some(Self::Description),
+            "DUBLIN_CORE_ELEMENT_FORMAT" => Some(Self::Format),
+            "DUBLIN_CORE_ELEMENT_IDENTIFIER" => Some(Self::Identifier),
+            "DUBLIN_CORE_ELEMENT_LANGUAGE" => Some(Self::Language),
+            "DUBLIN_CORE_ELEMENT_PUBLISHER" => Some(Self::Publisher),
+            "DUBLIN_CORE_ELEMENT_RELATION" => Some(Self::Relation),
+            "DUBLIN_CORE_ELEMENT_RIGHTS" => Some(Self::Rights),
+            "DUBLIN_CORE_ELEMENT_SOURCE" => Some(Self::Source),
+            "DUBLIN_CORE_ELEMENT_SUBJECT" => Some(Self::Subject),
+            "DUBLIN_CORE_ELEMENT_TITLE" => Some(Self::Title),
+            "DUBLIN_CORE_ELEMENT_TYPE" => Some(Self::Type),
+            _ => None,
+        }
+    }
+}
+/// FrontMatterFormat is the syntax a front matter block was written in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum FrontMatterFormat {
+    Unspecified = 0,
+    Yaml = 1,
+    Toml = 2,
+}
+impl FrontMatterFormat {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "FRONT_MATTER_FORMAT_UNSPECIFIED",
+            Self::Yaml => "FRONT_MATTER_FORMAT_YAML",
+            Self::Toml => "FRONT_MATTER_FORMAT_TOML",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "FRONT_MATTER_FORMAT_UNSPECIFIED" => Some(Self::Unspecified),
+            "FRONT_MATTER_FORMAT_YAML" => Some(Self::Yaml),
+            "FRONT_MATTER_FORMAT_TOML" => Some(Self::Toml),
+            _ => None,
+        }
+    }
+}
+/// IdentifierScheme names the closed identifier schemes on Identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum IdentifierScheme {
+    Unspecified = 0,
+    Doi = 1,
+    Pmid = 2,
+    Issn = 3,
+    PublisherId = 4,
+}
+impl IdentifierScheme {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "IDENTIFIER_SCHEME_UNSPECIFIED",
+            Self::Doi => "IDENTIFIER_SCHEME_DOI",
+            Self::Pmid => "IDENTIFIER_SCHEME_PMID",
+            Self::Issn => "IDENTIFIER_SCHEME_ISSN",
+            Self::PublisherId => "IDENTIFIER_SCHEME_PUBLISHER_ID",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "IDENTIFIER_SCHEME_UNSPECIFIED" => Some(Self::Unspecified),
+            "IDENTIFIER_SCHEME_DOI" => Some(Self::Doi),
+            "IDENTIFIER_SCHEME_PMID" => Some(Self::Pmid),
+            "IDENTIFIER_SCHEME_ISSN" => Some(Self::Issn),
+            "IDENTIFIER_SCHEME_PUBLISHER_ID" => Some(Self::PublisherId),
+            _ => None,
+        }
+    }
+}
 /// Alignment is a horizontal alignment a source declares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -3986,6 +5579,189 @@ impl VerticalAlignment {
         }
     }
 }
+/// StructuredDataKind names the dialect of a StructuredData block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum StructuredDataKind {
+    Unspecified = 0,
+    JsonLd = 1,
+    Microdata = 2,
+    Rdfa = 3,
+    Opengraph = 4,
+}
+impl StructuredDataKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "STRUCTURED_DATA_KIND_UNSPECIFIED",
+            Self::JsonLd => "STRUCTURED_DATA_KIND_JSON_LD",
+            Self::Microdata => "STRUCTURED_DATA_KIND_MICRODATA",
+            Self::Rdfa => "STRUCTURED_DATA_KIND_RDFA",
+            Self::Opengraph => "STRUCTURED_DATA_KIND_OPENGRAPH",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "STRUCTURED_DATA_KIND_UNSPECIFIED" => Some(Self::Unspecified),
+            "STRUCTURED_DATA_KIND_JSON_LD" => Some(Self::JsonLd),
+            "STRUCTURED_DATA_KIND_MICRODATA" => Some(Self::Microdata),
+            "STRUCTURED_DATA_KIND_RDFA" => Some(Self::Rdfa),
+            "STRUCTURED_DATA_KIND_OPENGRAPH" => Some(Self::Opengraph),
+            _ => None,
+        }
+    }
+}
+/// VlmStopReason mirrors docling's VlmStopReason (docling 2.140): why a VLM
+/// generation ended. Upstream's "unspecified" member is the zero value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum VlmStopReason {
+    Unspecified = 0,
+    /// The token budget ran out ("length"); the content is truncated.
+    Length = 1,
+    /// A configured stop sequence matched ("stop_sequence").
+    StopSequence = 2,
+    /// The model emitted its end-of-text token ("end_of_sequence"; OpenAI
+    /// "stop").
+    EndOfSequence = 3,
+    /// The provider withheld content under its safety policy
+    /// ("content_filter").
+    ContentFiltered = 4,
+    /// The inference call failed and produced no output ("inference_error").
+    InferenceError = 5,
+}
+impl VlmStopReason {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "VLM_STOP_REASON_UNSPECIFIED",
+            Self::Length => "VLM_STOP_REASON_LENGTH",
+            Self::StopSequence => "VLM_STOP_REASON_STOP_SEQUENCE",
+            Self::EndOfSequence => "VLM_STOP_REASON_END_OF_SEQUENCE",
+            Self::ContentFiltered => "VLM_STOP_REASON_CONTENT_FILTERED",
+            Self::InferenceError => "VLM_STOP_REASON_INFERENCE_ERROR",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "VLM_STOP_REASON_UNSPECIFIED" => Some(Self::Unspecified),
+            "VLM_STOP_REASON_LENGTH" => Some(Self::Length),
+            "VLM_STOP_REASON_STOP_SEQUENCE" => Some(Self::StopSequence),
+            "VLM_STOP_REASON_END_OF_SEQUENCE" => Some(Self::EndOfSequence),
+            "VLM_STOP_REASON_CONTENT_FILTERED" => Some(Self::ContentFiltered),
+            "VLM_STOP_REASON_INFERENCE_ERROR" => Some(Self::InferenceError),
+            _ => None,
+        }
+    }
+}
+/// GenerationTruncation names why a model generation was cut short.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum GenerationTruncation {
+    Unspecified = 0,
+    /// The generation kept repeating the same short unit and was cancelled
+    /// while streaming; the content is the output before the repeated tail.
+    Repetition = 1,
+}
+impl GenerationTruncation {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "GENERATION_TRUNCATION_UNSPECIFIED",
+            Self::Repetition => "GENERATION_TRUNCATION_REPETITION",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "GENERATION_TRUNCATION_UNSPECIFIED" => Some(Self::Unspecified),
+            "GENERATION_TRUNCATION_REPETITION" => Some(Self::Repetition),
+            _ => None,
+        }
+    }
+}
+/// GenerationIntervention names the decoding rule that overrode a model's
+/// top token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum GenerationIntervention {
+    /// The producer did not say.
+    Unspecified = 0,
+    /// The model's top token was chosen.
+    None = 1,
+    /// A no-repeat n-gram rule banned the model's top token.
+    RepeatBan = 2,
+    /// A structural guard (page count, per-page step cap) chose the token.
+    PageGuard = 3,
+}
+impl GenerationIntervention {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "GENERATION_INTERVENTION_UNSPECIFIED",
+            Self::None => "GENERATION_INTERVENTION_NONE",
+            Self::RepeatBan => "GENERATION_INTERVENTION_REPEAT_BAN",
+            Self::PageGuard => "GENERATION_INTERVENTION_PAGE_GUARD",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "GENERATION_INTERVENTION_UNSPECIFIED" => Some(Self::Unspecified),
+            "GENERATION_INTERVENTION_NONE" => Some(Self::None),
+            "GENERATION_INTERVENTION_REPEAT_BAN" => Some(Self::RepeatBan),
+            "GENERATION_INTERVENTION_PAGE_GUARD" => Some(Self::PageGuard),
+            _ => None,
+        }
+    }
+}
+/// ChangeKind classifies a tracked revision record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ChangeKind {
+    Unspecified = 0,
+    Insert = 1,
+    Delete = 2,
+    Format = 3,
+}
+impl ChangeKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "CHANGE_KIND_UNSPECIFIED",
+            Self::Insert => "CHANGE_KIND_INSERT",
+            Self::Delete => "CHANGE_KIND_DELETE",
+            Self::Format => "CHANGE_KIND_FORMAT",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "CHANGE_KIND_UNSPECIFIED" => Some(Self::Unspecified),
+            "CHANGE_KIND_INSERT" => Some(Self::Insert),
+            "CHANGE_KIND_DELETE" => Some(Self::Delete),
+            "CHANGE_KIND_FORMAT" => Some(Self::Format),
+            _ => None,
+        }
+    }
+}
 /// Trapped is a source's own three-valued trapping declaration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -4015,6 +5791,72 @@ impl Trapped {
             "TRAPPED_TRUE" => Some(Self::True),
             "TRAPPED_FALSE" => Some(Self::False),
             "TRAPPED_UNKNOWN" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+}
+/// NamedRangeKind distinguishes spreadsheet named ranges from database ranges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum NamedRangeKind {
+    Unspecified = 0,
+    Named = 1,
+    Database = 2,
+}
+impl NamedRangeKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "NAMED_RANGE_KIND_UNSPECIFIED",
+            Self::Named => "NAMED_RANGE_KIND_NAMED",
+            Self::Database => "NAMED_RANGE_KIND_DATABASE",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "NAMED_RANGE_KIND_UNSPECIFIED" => Some(Self::Unspecified),
+            "NAMED_RANGE_KIND_NAMED" => Some(Self::Named),
+            "NAMED_RANGE_KIND_DATABASE" => Some(Self::Database),
+            _ => None,
+        }
+    }
+}
+/// RecordLayoutSource names the form a fixed-record layout was supplied in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum RecordLayoutSource {
+    Unspecified = 0,
+    /// A COBOL copybook.
+    Copybook = 1,
+    /// The collector's own typed layout message.
+    Layout = 2,
+    /// A layout written as a Docling JSON document.
+    DoclingJson = 3,
+}
+impl RecordLayoutSource {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "RECORD_LAYOUT_SOURCE_UNSPECIFIED",
+            Self::Copybook => "RECORD_LAYOUT_SOURCE_COPYBOOK",
+            Self::Layout => "RECORD_LAYOUT_SOURCE_LAYOUT",
+            Self::DoclingJson => "RECORD_LAYOUT_SOURCE_DOCLING_JSON",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "RECORD_LAYOUT_SOURCE_UNSPECIFIED" => Some(Self::Unspecified),
+            "RECORD_LAYOUT_SOURCE_COPYBOOK" => Some(Self::Copybook),
+            "RECORD_LAYOUT_SOURCE_LAYOUT" => Some(Self::Layout),
+            "RECORD_LAYOUT_SOURCE_DOCLING_JSON" => Some(Self::DoclingJson),
             _ => None,
         }
     }

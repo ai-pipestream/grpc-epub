@@ -104,16 +104,24 @@ const MAX_QUOTED_CHARS: usize = 120;
 pub enum Outcome {
     /// A `status` trailer was delivered. The stream ends cleanly.
     Complete,
-    /// The client stopped reading. Nothing further can be said to it.
+    /// The client hung up. Nothing further can be said to it.
     Abandoned,
+    /// The client is still there but took nothing for the whole stall
+    /// window, so the book was cut short. The call must end with this
+    /// DEADLINE_EXCEEDED status: a reader that is slow rather than gone
+    /// drains what was buffered and must not then see a clean end.
+    Stalled(Box<Status>),
     /// The call must end with this gRPC status.
     Failed(Box<Status>),
 }
 
-/// Internal control flow: either the client is gone or the call has failed.
+/// Internal control flow: the client is gone, has stalled, or the call has
+/// failed.
 enum Abort {
-    /// The client stopped reading.
+    /// The client hung up.
     Gone,
+    /// The client took nothing for the whole stall window.
+    Stalled,
     /// The call must end with this status.
     Failed(Box<Status>),
 }
@@ -209,11 +217,11 @@ impl Sink {
         };
         match runtime.block_on(self.tx.send_timeout(message, self.stall)) {
             Ok(()) => Ok(()),
-            // A client that has read nothing for the whole stall window has
-            // abandoned the call. Reporting a status to it would mean sending
-            // on the channel it is not draining, so there is nothing useful
-            // left to do but free the thread.
-            Err(_) => Err(Abort::Gone),
+            Err(mpsc::error::SendTimeoutError::Closed(_)) => Err(Abort::Gone),
+            // A client that has read nothing for the whole stall window may
+            // be slow rather than gone. The thread is freed either way, and
+            // the stall is reported so the call does not end as a success.
+            Err(mpsc::error::SendTimeoutError::Timeout(_)) => Err(Abort::Stalled),
         }
     }
 }
@@ -228,6 +236,11 @@ pub fn run(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> 
     match parse(bytes, limits, metrics, sink) {
         Ok(()) => Outcome::Complete,
         Err(Abort::Gone) => Outcome::Abandoned,
+        Err(Abort::Stalled) => Outcome::Stalled(Box::new(Status::deadline_exceeded(format!(
+            "the client took no event for {} ms while the book was being sent, so the parse \
+             stopped and the events already delivered are not the whole book",
+            sink.stall.as_millis()
+        )))),
         Err(Abort::Failed(status)) => Outcome::Failed(status),
     }
 }
@@ -302,15 +315,19 @@ impl Preread {
 struct Warnings {
     /// Warnings gathered so far, capped at [`MAX_WARNINGS`].
     entries: Vec<pb::ParseWarning>,
+    /// Warnings raised past the cap, counted rather than listed.
+    dropped: u64,
     /// Resource kinds already reported as excluded, so the trailer carries one
     /// warning per kind rather than one per file.
     reported_kinds: HashSet<i32>,
 }
 
 impl Warnings {
-    /// Record a warning, dropping it once the cap is reached.
+    /// Record a warning, counting it instead of listing it once the cap is
+    /// reached.
     fn push(&mut self, code: pb::ParseWarningCode, href: &str, message: impl Into<String>) {
         if self.entries.len() >= MAX_WARNINGS {
+            self.dropped += 1;
             return;
         }
         self.entries.push(pb::ParseWarning {
@@ -395,6 +412,45 @@ fn is_nested_archive(media_type: &str, path: &str) -> bool {
         .is_some_and(|extension| {
             extension.eq_ignore_ascii_case("zip") || extension.eq_ignore_ascii_case("epub")
         })
+}
+
+/// Report what the package document got wrong that would otherwise read as
+/// an ordinary default: a `unique-identifier` that names no `dc:identifier`,
+/// and attributes that did not parse.
+fn package_warnings(package: &Package, opf_path: &str, warnings: &mut Warnings) {
+    let names_one = package
+        .metadata
+        .identifiers
+        .iter()
+        .any(|identifier| identifier.id == package.unique_identifier_id);
+    if package.unique_identifier_id.is_empty() {
+        warnings.push(
+            pb::ParseWarningCode::Metadata,
+            opf_path,
+            "the package names no unique-identifier, so EpubInfo.unique_identifier is empty",
+        );
+    } else if !names_one {
+        warnings.push(
+            pb::ParseWarningCode::Metadata,
+            opf_path,
+            format!(
+                "the package unique-identifier names the id {}, which no dc:identifier \
+                 carries, so EpubInfo.unique_identifier is empty",
+                quoted(&package.unique_identifier_id)
+            ),
+        );
+    }
+    if package.malformed_attributes > 0 {
+        warnings.push(
+            pb::ParseWarningCode::Metadata,
+            opf_path,
+            format!(
+                "{} elements of the package document hold an attribute that does not parse; \
+                 those attributes were read as absent",
+                package.malformed_attributes
+            ),
+        );
+    }
 }
 
 /// `value` quoted for a warning message, cut short past [`MAX_QUOTED_CHARS`].
@@ -592,6 +648,7 @@ fn parse(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> Re
     let package: Package = opf::parse_package(&opf_bytes)
         .map_err(|e| Status::invalid_argument(format!("{opf_path}: {e}")))?;
     let opf_dir = href::parent_dir(&opf_path).to_owned();
+    package_warnings(&package, &opf_path, &mut warnings);
 
     // --- Resolve the manifest ----------------------------------------------
     let mut resolved: Vec<Resolved<'_>> = Vec::with_capacity(package.manifest.len());
@@ -608,7 +665,19 @@ fn parse(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> Re
             Ok(Target::Remote(uri)) => (uri, None, true, None),
             Err(error) => (item.href.clone(), None, false, Some(error)),
         };
-        by_id.entry(item.id.as_str()).or_insert(resolved.len());
+        if by_id.contains_key(item.id.as_str()) {
+            warnings.push(
+                pb::ParseWarningCode::Metadata,
+                &item.href,
+                format!(
+                    "the manifest declares the id {} more than once; a reference to it \
+                     resolves to the first item with it",
+                    quoted(&item.id)
+                ),
+            );
+        } else {
+            by_id.insert(item.id.as_str(), resolved.len());
+        }
         resolved.push(Resolved {
             item,
             path,
@@ -629,6 +698,7 @@ fn parse(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> Re
     // positions that differ only when the chapter is the spine item's
     // fallback; see [`chapter_source`].
     let mut spine: Vec<(usize, usize, &opf::SpineItem)> = Vec::with_capacity(package.spine.len());
+    let mut repeats = Repeats::default();
     for itemref in &package.spine {
         let Some(&position) = by_id.get(itemref.idref.as_str()) else {
             return Err(Status::invalid_argument(format!(
@@ -650,7 +720,9 @@ fn parse(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> Re
                 ))
                 .into());
             }
-            spine.push((position, source, itemref));
+            if repeats.first_time(entry) {
+                spine.push((position, source, itemref));
+            }
             continue;
         }
         // Nothing in the chain is in the archive; say why for the spine item
@@ -676,6 +748,18 @@ fn parse(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> Re
             itemref.idref, target.path
         ))
         .into());
+    }
+
+    for (entry, count) in repeats.reported() {
+        let path = &entries[entry].name;
+        warnings.push(
+            pb::ParseWarningCode::Metadata,
+            path,
+            format!(
+                "the spine names {path:?} {count} more times after its first itemref; a chapter \
+                 is sent once, so the repeats were dropped"
+            ),
+        );
     }
 
     // --- info ---------------------------------------------------------------
@@ -723,6 +807,8 @@ fn parse(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> Re
             .entries
             .iter()
             .map(|entry| pb::MetadataEntry {
+                form: metadata_form(entry.form) as i32,
+                refines: entry.refines.clone(),
                 element: entry.element.clone(),
                 value: entry.value.clone(),
                 id: entry.id.clone(),
@@ -878,9 +964,27 @@ fn parse(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> Re
             warnings.push(
                 pb::ParseWarningCode::Metadata,
                 &target.path,
-                "the navigation document named no entries this server could read",
+                match &parsed.broken_at {
+                    Some(broken) => {
+                        format!("the navigation document broke before naming any entry: {broken}")
+                    }
+                    None => {
+                        "the navigation document named no entries this server could read".to_owned()
+                    }
+                },
             );
         } else {
+            if let Some(broken) = &parsed.broken_at {
+                warnings.push(
+                    pb::ParseWarningCode::IncompleteStructure,
+                    &target.path,
+                    format!(
+                        "the navigation document stopped being readable part way through, so \
+                         the outline holds only the {} entries before the break: {broken}",
+                        parsed.flatten().len()
+                    ),
+                );
+            }
             sink.emit(pb::parse_epub_response::Event::Navigation(pb::Navigation {
                 source_href: parsed.source_href.clone(),
                 toc: parsed.toc.iter().map(nav_point).collect(),
@@ -913,9 +1017,38 @@ fn parse(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> Re
                 warnings.push(
                     pb::ParseWarningCode::Metadata,
                     &path,
-                    "the media overlay declared no cues this server could read",
+                    match &parsed.broken_at {
+                        Some(broken) => {
+                            format!("the media overlay broke before declaring any cue: {broken}")
+                        }
+                        None => {
+                            "the media overlay declared no cues this server could read".to_owned()
+                        }
+                    },
                 );
                 continue;
+            }
+            if let Some(broken) = &parsed.broken_at {
+                warnings.push(
+                    pb::ParseWarningCode::IncompleteStructure,
+                    &path,
+                    format!(
+                        "the media overlay stopped being readable part way through, so it \
+                         holds only the {} cues before the break: {broken}",
+                        parsed.cues.len()
+                    ),
+                );
+            }
+            if parsed.unreadable_clocks > 0 {
+                warnings.push(
+                    pb::ParseWarningCode::Metadata,
+                    &path,
+                    format!(
+                        "{} clip bounds in the media overlay are not SMIL clock values; those \
+                         cues carry no start or end time rather than a zero one",
+                        parsed.unreadable_clocks
+                    ),
+                );
             }
             sink.emit(pb::parse_epub_response::Event::MediaOverlay(
                 pb::MediaOverlay {
@@ -1038,8 +1171,52 @@ fn parse(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> Re
         uncompressed_bytes: budget.consumed(),
         entries_read: budget.entries(),
         warnings: warnings.entries,
+        warnings_dropped: warnings.dropped,
     }))?;
     Ok(())
+}
+
+/// The archive entries the spine has already claimed as chapters.
+///
+/// Every archive entry goes out at most once, and the spine is the one place
+/// a package can ask for the same entry twice: an itemref repeated, or two
+/// itemrefs whose fallback chains meet in one file. Honouring each repeat
+/// would send the entry once per itemref, and the per-entry ratio rule
+/// cannot see that, so a spine a few hundred bytes long could cost the whole
+/// decompression budget. The first itemref keeps the chapter; the repeats
+/// are counted here and reported on the trailer, once per entry.
+#[derive(Default)]
+struct Repeats {
+    /// Repeat count by archive entry, for every entry the spine named.
+    counts: HashMap<usize, u32>,
+    /// Entries named more than once, in the order their first repeat came.
+    repeated: Vec<usize>,
+}
+
+impl Repeats {
+    /// Claim `entry` for the chapter walk; `false` when the spine already has.
+    fn first_time(&mut self, entry: usize) -> bool {
+        match self.counts.get_mut(&entry) {
+            None => {
+                self.counts.insert(entry, 0);
+                true
+            }
+            Some(count) => {
+                if *count == 0 {
+                    self.repeated.push(entry);
+                }
+                *count = count.saturating_add(1);
+                false
+            }
+        }
+    }
+
+    /// Every entry the spine repeated, with how many times, in order.
+    fn reported(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
+        self.repeated
+            .iter()
+            .map(|entry| (*entry, self.counts[entry]))
+    }
 }
 
 /// Longest manifest fallback chain followed from a spine item.
@@ -1273,6 +1450,16 @@ fn read_named(
     archive::read_entry(archive, &entries[position], limits, budget).map(Some)
 }
 
+/// The wire form of an OPF metadata element's kind.
+const fn metadata_form(form: opf::MetaForm) -> pb::MetadataForm {
+    match form {
+        opf::MetaForm::DublinCore => pb::MetadataForm::DublinCore,
+        opf::MetaForm::MetaProperty => pb::MetadataForm::MetaProperty,
+        opf::MetaForm::MetaName => pb::MetadataForm::MetaName,
+        opf::MetaForm::OtherElement => pb::MetadataForm::OtherElement,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1358,5 +1545,10 @@ mod tests {
             warnings.push(pb::ParseWarningCode::Metadata, "x", format!("{i}"));
         }
         assert_eq!(warnings.entries.len(), MAX_WARNINGS);
+        assert_eq!(
+            warnings.dropped,
+            MAX_WARNINGS as u64 + 1,
+            "every warning past the cap is counted"
+        );
     }
 }

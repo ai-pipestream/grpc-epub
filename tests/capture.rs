@@ -13,7 +13,6 @@ mod common;
 
 use grpc_epub::document_fold::integrity_errors;
 use grpc_epub::proto::v1 as pb;
-use prost_types::value::Kind;
 
 /// Options that ask for the projection and nothing else.
 fn with_document() -> pb::ParseOptions {
@@ -357,10 +356,19 @@ async fn the_document_carries_the_books_own_metadata_typed() {
     assert_eq!(meta.language.as_deref(), Some("en-GB"));
     assert_eq!(meta.keywords, ["Computing"]);
 
-    // Dublin Core's open half, which no typed field claims.
-    assert_eq!(meta.extra["epub.publisher"], "Analytical Press");
-    assert_eq!(meta.extra["epub.identifier.0"], "urn:isbn:9780000000000");
-    assert_eq!(meta.extra["epub.identifier.0.scheme"], "ISBN");
+    // The publisher and the identifiers have typed slots now.
+    assert_eq!(meta.publisher.as_deref(), Some("Analytical Press"));
+    assert_eq!(meta.identifiers.len(), 1);
+    assert_eq!(meta.identifiers[0].value, "urn:isbn:9780000000000");
+    assert_eq!(meta.identifiers[0].kind, "ISBN");
+    assert!(
+        !meta
+            .extra
+            .keys()
+            .any(|key| key.starts_with("epub.identifier") || key == "epub.publisher"),
+        "and no string copy beside them: {:?}",
+        meta.extra
+    );
 
     let body = document
         .body
@@ -383,9 +391,14 @@ async fn the_document_carries_the_books_own_metadata_typed() {
         "epub.creators",
         "epub.date",
     ] {
-        assert!(!body.custom_fields.contains_key(typed), "{typed} is typed");
         assert!(!meta.extra.contains_key(typed), "{typed} is typed");
     }
+    // And every other statement has a typed home, so the open map is empty.
+    assert!(meta.extra.is_empty(), "{:?}", meta.extra);
+    assert!(
+        body.custom_fields.is_empty(),
+        "no custom field bag on the body"
+    );
 }
 
 #[tokio::test]
@@ -496,17 +509,13 @@ async fn a_narrated_chapter_says_so_without_the_overlay_being_parsed() {
     assert_eq!(chapters[1].media_overlay_href, "");
 
     let document = common::documents(&events)[0];
-    let fields = &document.groups[0]
-        .meta
-        .as_ref()
-        .expect("chapter meta")
-        .custom_fields;
+    let spine = document.groups[0].spine.as_ref().expect("spine facts");
     assert_eq!(
-        fields["epub.media_overlay_href"].kind,
-        Some(Kind::StringValue("OEBPS/overlays/chap1.smil".to_owned()))
+        spine.overlay_href.as_deref(),
+        Some("OEBPS/overlays/chap1.smil")
     );
     assert!(
-        !fields.contains_key("epub.media_overlay_cues"),
+        spine.overlay_cues.is_empty(),
         "no cues were read, so none are claimed"
     );
     assert!(document.media.is_none());
@@ -538,8 +547,8 @@ async fn asking_for_media_overlays_yields_cue_level_timings() {
         overlay.cues[0].audio_href, "OEBPS/audio/chap1.mp3",
         "resolved against the overlay's own directory, not the OPF's"
     );
-    assert!((overlay.cues[0].end_time - 12.5).abs() < f64::EPSILON);
-    assert!((overlay.cues[1].start_time - 12.5).abs() < f64::EPSILON);
+    assert!((overlay.cues[0].end_time.expect("stated") - 12.5).abs() < f64::EPSILON);
+    assert!((overlay.cues[1].start_time.expect("stated") - 12.5).abs() < f64::EPSILON);
 
     // The alignment is available even though the recording itself was not
     // requested: audio is excluded by the default include options.
@@ -560,15 +569,13 @@ async fn asking_for_media_overlays_yields_cue_level_timings() {
             .expect("a duration"),
         20_000.0
     );
-    let fields = &document.groups[0]
-        .meta
+    let cues = &document.groups[0]
+        .spine
         .as_ref()
-        .expect("chapter meta")
-        .custom_fields;
-    let Some(Kind::ListValue(cues)) = fields["epub.media_overlay_cues"].kind.as_ref() else {
-        panic!("the cues are a list");
-    };
-    assert_eq!(cues.values.len(), 2);
+        .expect("spine facts")
+        .overlay_cues;
+    assert_eq!(cues.len(), 2);
+    assert_eq!(cues[1].end_seconds, Some(20.0));
     assert!(integrity_errors(document).is_empty());
 }
 
@@ -601,4 +608,196 @@ async fn the_build_advertises_what_it_can_now_read() {
             info.features
         );
     }
+}
+
+/// A navigation document that breaks part way through used to arrive as a
+/// shorter outline with nothing to say it was cut. The outline still carries
+/// what came before the break, and the trailer now says it is incomplete.
+#[tokio::test]
+async fn a_navigation_document_that_breaks_part_way_is_reported_incomplete() {
+    let broken_nav = common::nav_xhtml().replace(
+        "<ol><li><a href=\"text/chap2.xhtml#part2\">",
+        "<!x><ol><li><a href=\"text/chap2.xhtml#part2\">",
+    );
+    assert_ne!(broken_nav, common::nav_xhtml(), "the fixture changed shape");
+    let book = common::shell()
+        .add(
+            common::OPF_PATH,
+            common::opf_xml(
+                &[("ch1", "text/chap1.xhtml"), ("ch2", "text/chap2.xhtml")],
+                &[
+                    ("cover-img", "images/cover.png", "image/png", "cover-image"),
+                    ("nav", "nav.xhtml", "application/xhtml+xml", "nav"),
+                ],
+            ),
+        )
+        .add(common::NAV, broken_nav)
+        .add(
+            common::CHAP1,
+            common::chapter_xhtml("Chapter One", "The first chapter."),
+        )
+        .add(
+            common::CHAP2,
+            common::chapter_xhtml("Chapter Two", "The second chapter."),
+        )
+        .add(common::COVER, common::IMAGE)
+        .build();
+
+    let harness = common::start().await;
+    let events = harness.parse_ok(&book).await;
+    let navigation = common::navigation(&events).expect("a navigation event");
+    assert_eq!(
+        navigation.toc.len(),
+        1,
+        "the entry before the break is kept"
+    );
+    assert!(
+        navigation.toc[0].children.is_empty(),
+        "the nested entry after the break is not"
+    );
+
+    let incomplete: Vec<&pb::ParseWarning> = common::status(&events)
+        .warnings
+        .iter()
+        .filter(|warning| warning.code == pb::ParseWarningCode::IncompleteStructure as i32)
+        .collect();
+    assert_eq!(
+        incomplete.len(),
+        1,
+        "{:?}",
+        common::status(&events).warnings
+    );
+    assert_eq!(incomplete[0].href, common::NAV);
+    assert!(
+        incomplete[0].message.contains("at byte"),
+        "{}",
+        incomplete[0].message
+    );
+
+    // The sound book reports nothing of the kind.
+    let sound = harness.parse_ok(&common::with_nav()).await;
+    assert!(
+        !common::status(&sound)
+            .warnings
+            .iter()
+            .any(|warning| warning.code == pb::ParseWarningCode::IncompleteStructure as i32)
+    );
+}
+
+/// The same for a media overlay: the cues before the break go out, and the
+/// trailer says the narration alignment is incomplete.
+#[tokio::test]
+async fn a_media_overlay_that_breaks_part_way_is_reported_incomplete() {
+    let broken_smil = common::smil_xml().replace("<par id=\"p2\">", "<!x><par id=\"p2\">");
+    assert_ne!(broken_smil, common::smil_xml(), "the fixture changed shape");
+    let manifest = "\
+    <item id=\"ch1\" href=\"text/chap1.xhtml\" media-type=\"application/xhtml+xml\" \
+     media-overlay=\"ov1\"/>\n\
+    <item id=\"ch2\" href=\"text/chap2.xhtml\" media-type=\"application/xhtml+xml\"/>\n\
+    <item id=\"ov1\" href=\"overlays/chap1.smil\" media-type=\"application/smil+xml\"/>\n";
+    let book = common::shell()
+        .add(
+            common::OPF_PATH,
+            common::package(
+                manifest,
+                "    <itemref idref=\"ch1\"/>\n    <itemref idref=\"ch2\"/>\n",
+            ),
+        )
+        .add(common::OVERLAY, broken_smil)
+        .add(
+            common::CHAP1,
+            common::chapter_xhtml("Chapter One", "The first chapter."),
+        )
+        .add(
+            common::CHAP2,
+            common::chapter_xhtml("Chapter Two", "The second chapter."),
+        )
+        .build();
+
+    let harness = common::start().await;
+    let events = harness
+        .parse(
+            &book,
+            pb::ParseOptions {
+                parse_media_overlays: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the book should parse");
+    let overlays = common::overlays(&events);
+    assert_eq!(overlays.len(), 1);
+    assert_eq!(
+        overlays[0].cues.len(),
+        1,
+        "the cue before the break is kept"
+    );
+    let status = common::status(&events);
+    assert!(
+        status.warnings.iter().any(|warning| {
+            warning.code == pb::ParseWarningCode::IncompleteStructure as i32
+                && warning.href == common::OVERLAY
+        }),
+        "{:?}",
+        status.warnings
+    );
+}
+
+/// The `PARSE_WARNING_CODE_METADATA` warnings of a parse, as (href, message).
+fn metadata_warnings(events: &[pb::parse_epub_response::Event]) -> Vec<(String, String)> {
+    common::status(events)
+        .warnings
+        .iter()
+        .filter(|warning| warning.code == pb::ParseWarningCode::Metadata as i32)
+        .map(|warning| (warning.href.clone(), warning.message.clone()))
+        .collect()
+}
+
+#[tokio::test]
+async fn package_defaults_the_opf_got_wrong_are_reported() {
+    // Three silent defaults in one package:
+    // - `unique-identifier` names an id no `dc:identifier` carries;
+    // - two manifest items share the id `ch1`;
+    // - an item's attribute is not quoted.
+    // Each used to read as an ordinary book.
+    let opf = r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="nosuch">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>T</dc:title>
+    <dc:identifier id="bookid">urn:isbn:9780000000000</dc:identifier>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="text/chap1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch1" href="text/chap2.xhtml" media-type="application/xhtml+xml"/>
+    <item id="cover-img" href="images/cover.png" media-type=image/png/>
+  </manifest>
+  <spine><itemref idref="ch1"/></spine>
+</package>"#;
+    let book = common::shell()
+        .add(common::OPF_PATH, opf)
+        .add(
+            common::CHAP1,
+            common::chapter_xhtml("Chapter One", "The first chapter."),
+        )
+        .add(
+            common::CHAP2,
+            common::chapter_xhtml("Chapter Two", "The second chapter."),
+        )
+        .add(common::COVER, common::IMAGE)
+        .build();
+    let harness = common::start().await;
+    let events = harness.parse_ok(&book).await;
+    let warnings = metadata_warnings(&events);
+    let said = |needle: &str| warnings.iter().any(|(_, message)| message.contains(needle));
+    assert!(
+        said("nosuch"),
+        "the dangling unique-identifier: {warnings:?}"
+    );
+    assert!(said("ch1"), "the duplicated manifest id: {warnings:?}");
+    assert!(said("attribute"), "the malformed attribute: {warnings:?}");
+
+    // The sound book raises none of these.
+    let sound = harness.parse_ok(&common::minimal()).await;
+    assert_eq!(metadata_warnings(&sound), Vec::<(String, String)>::new());
 }

@@ -130,10 +130,14 @@ What it contains is the skeleton of the book:
 - The book's table of contents is `Document.outline` and, when the media
   overlays were parsed, the narration's length is `Document.media.duration_ms`.
 - One `GROUP_LABEL_CHAPTER` group per spine item, in spine order, named by its
-  resolved href, carrying `epub.idref`, `epub.media_type`, `epub.linear`,
-  `epub.spine_index` and `epub.properties`.
-- One `PictureItem` per emitted image resource, carrying `epub.href`,
-  `epub.manifest_id` and, for the cover, `epub.cover`.
+  resolved href, its spine facts typed in `GroupItem.spine` (`idref`,
+  `media_type`, `linear`, `spine_index`, `properties`, the overlay href and,
+  when the overlays were parsed, its cues) and the collector stamp on
+  `GroupItem.source`.
+- One `PictureItem` per emitted image resource, its manifest id in
+  `PictureMeta.source_id`; the cover is `DocumentMeta.cover`, a ref to it.
+- The stream's warnings in `Document.warnings`, each with a fleet
+  `WarningCode`.
 
 The chapter groups have no children, on purpose: chapter XHTML is not parsed
 here, and the groups exist so the HTML collector's items can merge into them
@@ -153,13 +157,14 @@ and leaves the typed field unset rather than being guessed at. The reader is
 library, and no timezone invented beyond the UTC default the profile itself
 specifies.
 
-`DocumentMeta.extra` and the body group's `meta.custom_fields` carry what
-Dublin Core leaves genuinely open, and only that: `epub.publisher`,
-`epub.rights`, `epub.source`, `epub.type`, `epub.format`, `epub.coverage`,
-`epub.relation`, `epub.description`, the MARC relator roles and sort names,
-subtitles by their `title-type`, and each `dc:identifier` on its own key. A
-fact the schema types is written to its typed field and nowhere else: a string
-copy beside a typed field is a second answer with no tiebreaker.
+The publisher, description, rights statement, identifiers (with their ids),
+credits (with relator codes and sort names), EPUB version and package files
+are typed `DocumentMeta` fields. So are the titles beside the main one
+(`title_variants`, each with its `title-type` as a `TitleKind`) and every
+`dc:source`, `dc:type`, `dc:format`, `dc:coverage` and `dc:relation`
+(`dublin_core`, in file order, with its `opf:scheme`). Nothing is written to
+`DocumentMeta.extra` or to a `custom_fields` bag, and a fact the schema types is written
+to its typed field and nowhere else.
 
 **No bytes go inside the Document.** A Document is one gRPC message and clients
 commonly cap receives at 4 MiB, so `ImageRef.uri` is a pointer, not a data URI:
@@ -190,7 +195,7 @@ Events already delivered stay valid.
 | `RESOURCE_EXHAUSTED` | upload, entry count, total inflated size or an entry's compression ratio over its cap, or the server already holding as much upload as its process-wide budget allows |
 | `INVALID_ARGUMENT` | not a ZIP, truncated, or an EPUB whose `container.xml`, OPF or spine is missing or unusable, a spine href that escapes the archive included |
 | `UNIMPLEMENTED` | a ZIP that is not an EPUB, or one this build cannot open: DRM, entry encryption, or a compression method outside store and deflate |
-| `DEADLINE_EXCEEDED` | no request frame arrived within the idle timeout, or the whole upload was not in within the upload timeout |
+| `DEADLINE_EXCEEDED` | no request frame arrived within the idle timeout, the whole upload was not in within the upload timeout, or the client took no response event for 30 s while the book was being sent (the events it did receive are not the whole book) |
 | `INTERNAL` | a bug here; the parser panicked |
 
 `grpc.health.v1.Health` is registered and reports
@@ -214,6 +219,10 @@ Events already delivered stay valid.
 | `GRPC_EPUB_MAX_BUFFERED_UPLOAD_MIB` | document cap × parse slots (`2048`) | upload bytes the process holds at once across every call; an upload that would pass it fails with `RESOURCE_EXHAUSTED` instead of waiting; never below the document cap |
 | `GRPC_EPUB_IDLE_TIMEOUT_SECONDS` | `30` | longest wait for the next request frame; past it the call ends with `DEADLINE_EXCEEDED` and frees its share of the upload budget |
 | `GRPC_EPUB_UPLOAD_TIMEOUT_SECONDS` | `300` | longest a call's whole upload may take, options frame included; past it the call ends with `DEADLINE_EXCEEDED` and frees its share of the upload budget, however steadily it was sending |
+
+A numeric variable that is set and is not a whole number (`20k`, `64MiB`)
+stops the server at startup with an error naming it, rather than running it
+on the default. A limit set to `0` means the default, as it always has.
 
 Every size limit is also readable at runtime through `GetServiceInfo` (the
 idle and upload timeouts are not on the wire; both are in the startup line).

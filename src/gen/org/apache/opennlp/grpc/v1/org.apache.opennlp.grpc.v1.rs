@@ -255,6 +255,9 @@ pub struct EntitySource {
     /// matches the canonical span.
     #[prost(message, optional, tag="4")]
     pub annotation_span: ::core::option::Option<AnnotationSpan>,
+    /// Typed engine identifier when known; unset when unknown (`engine` holds raw).
+    #[prost(enumeration="AnalysisEngine", optional, tag="5")]
+    pub engine_enum: ::core::option::Option<i32>,
 }
 /// Offset range for an annotation. The coordinate space is explicit so future
 /// token-relative indices can be represented without overloading field names.
@@ -356,6 +359,9 @@ pub struct ChunkSource {
     /// canonical span (providers may tokenize differently). Unset when it matches.
     #[prost(message, optional, tag="3")]
     pub annotation_span: ::core::option::Option<AnnotationSpan>,
+    /// Typed engine identifier when known; unset when unknown (`engine` holds raw).
+    #[prost(enumeration="AnalysisEngine", optional, tag="4")]
+    pub engine_enum: ::core::option::Option<i32>,
 }
 /// A chunk produced by a chunking strategy. The strategy and the list of
 /// embedding models are declared on the containing ChunkEmbeddingGroup.
@@ -474,6 +480,9 @@ pub struct ParseTree {
     /// The engine/backend that served this parser (e.g. "opennlp-me").
     #[prost(string, tag="4")]
     pub engine: ::prost::alloc::string::String,
+    /// Typed engine identifier when known; unset when unknown (`engine` holds raw).
+    #[prost(enumeration="AnalysisEngine", optional, tag="5")]
+    pub engine_enum: ::core::option::Option<i32>,
 }
 /// One node of a constituency parse. A nonterminal is a phrase (its label is a phrase tag such
 /// as S/NP/VP and it has children); a terminal is a single token (its label is the POS tag, it
@@ -1086,6 +1095,9 @@ pub struct DependencyAnnotationList {
     /// Runtime engine that served the parser.
     #[prost(string, tag="3")]
     pub engine: ::prost::alloc::string::String,
+    /// Typed engine identifier when known; unset when unknown (`engine` holds raw).
+    #[prost(enumeration="AnalysisEngine", optional, tag="4")]
+    pub engine_enum: ::core::option::Option<i32>,
 }
 /// One dependency arc anchored on its dependent token.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1164,6 +1176,51 @@ impl StemmerAlgorithm {
             "STEMMER_ALGORITHM_LIGHT" => Some(Self::Light),
             "STEMMER_ALGORITHM_MINIMAL" => Some(Self::Minimal),
             "STEMMER_ALGORITHM_HUNSPELL" => Some(Self::Hunspell),
+            _ => None,
+        }
+    }
+}
+/// Runtime NLP engine that produced an annotation or model provenance entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum AnalysisEngine {
+    /// Engine unspecified or not in the closed set; see `engine` for raw spelling.
+    Unspecified = 0,
+    /// Apache OpenNLP Maximum Entropy / perceptron runtime.
+    OpennlpMe = 1,
+    /// ONNX Runtime inference engine.
+    Onnx = 2,
+    /// Rule-based detector or tokenizer.
+    Rules = 3,
+    /// Dictionary / gazetteer lookup engine.
+    Dictionary = 4,
+    /// UAX #29 rule-based tokenizer.
+    Uax29 = 5,
+}
+impl AnalysisEngine {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "ANALYSIS_ENGINE_UNSPECIFIED",
+            Self::OpennlpMe => "ANALYSIS_ENGINE_OPENNLP_ME",
+            Self::Onnx => "ANALYSIS_ENGINE_ONNX",
+            Self::Rules => "ANALYSIS_ENGINE_RULES",
+            Self::Dictionary => "ANALYSIS_ENGINE_DICTIONARY",
+            Self::Uax29 => "ANALYSIS_ENGINE_UAX29",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "ANALYSIS_ENGINE_UNSPECIFIED" => Some(Self::Unspecified),
+            "ANALYSIS_ENGINE_OPENNLP_ME" => Some(Self::OpennlpMe),
+            "ANALYSIS_ENGINE_ONNX" => Some(Self::Onnx),
+            "ANALYSIS_ENGINE_RULES" => Some(Self::Rules),
+            "ANALYSIS_ENGINE_DICTIONARY" => Some(Self::Dictionary),
+            "ANALYSIS_ENGINE_UAX29" => Some(Self::Uax29),
             _ => None,
         }
     }
@@ -1804,6 +1861,9 @@ pub struct ModelProvenance {
     /// Model or resource version when the artifact states one.
     #[prost(string, optional, tag="7")]
     pub version: ::core::option::Option<::prost::alloc::string::String>,
+    /// Typed engine identifier when known; unset when unknown (`engine` holds raw).
+    #[prost(enumeration="AnalysisEngine", optional, tag="8")]
+    pub engine_enum: ::core::option::Option<i32>,
 }
 /// A named layer of typed annotations.
 #[derive(Clone, PartialEq, ::prost::Message)]
