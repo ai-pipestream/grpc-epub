@@ -1999,8 +1999,14 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(identifier_scheme("DOI"), Some(doc::IdentifierScheme::Doi as i32));
-        assert_eq!(identifier_scheme("issn"), Some(doc::IdentifierScheme::Issn as i32));
+        assert_eq!(
+            identifier_scheme("DOI"),
+            Some(doc::IdentifierScheme::Doi as i32)
+        );
+        assert_eq!(
+            identifier_scheme("issn"),
+            Some(doc::IdentifierScheme::Issn as i32)
+        );
         assert_eq!(identifier_scheme("ISBN"), None);
         assert_eq!(
             meta.extra,
