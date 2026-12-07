@@ -15,7 +15,7 @@ jobs:
     strategy:
       matrix:
         toolchain:
-          - "1.88"  # MSRV, set by tonic 0.14. Installed with rustup.
+          - "1.89"  # MSRV, set by zip 9.9. Installed with rustup.
           - stable  # The hardened image's own toolchain, rustfmt and clippy.
           - beta    # Installed with rustup.
     steps:
