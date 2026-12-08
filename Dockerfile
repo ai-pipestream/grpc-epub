@@ -45,7 +45,7 @@ RUN cargo build --release --locked
 # (`grpc.health.v1.Health/Check`, which this server registers) rather than a
 # Dockerfile HEALTHCHECK, because there is no shell here to run one with.
 # ---------------------------------------------------------------------------
-FROM dhi.io/debian-base:trixie-debian13@sha256:80a0897e009a3950d7f3dbe706bc793757a2116152bf8ffeddcb3dff464df0f1
+FROM dhi.io/debian-base:trixie-debian13@sha256:76217b8e9d0bdd993a11362216e7a7a4ed17a5dd409751b6fd18c01ecb5ed057
 
 COPY --from=builder /src/target/release/grpc-epub /usr/local/bin/grpc-epub
 
