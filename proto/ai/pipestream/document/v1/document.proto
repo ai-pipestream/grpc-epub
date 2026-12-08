@@ -609,9 +609,14 @@ message FineRef {
 // `end_time == start_time` represents a documented instant; `end_time < start_time`
 // is invalid. The Pydantic model carries a `kind: Literal["track"]` discriminator
 // field; on the wire that role is played by the parent `SourceType` oneof tag.
+//
+// DoclingDocument schema 1.13.0 (docling-core v2.110.0, upstream #1125) makes both
+// times optional: a cue without timing has neither a start nor an end time, and a
+// source with only one of them is invalid. Both fields are presence-tracked. An
+// unset time is absent, not 0. A set 0 is an instant at the origin.
 message TrackSource {
-  double start_time = 1;
-  double end_time = 2;
+  optional double start_time = 1;
+  optional double end_time = 2;
   optional string identifier = 3;
   optional string voice = 4;
 }
@@ -1689,24 +1694,24 @@ message PictureMeta {
 // Closed MIME types accepted by docling-core MediaRef (MEDIA_EXTENSIONS).
 enum MediaMimeType {
   MEDIA_MIME_TYPE_UNSPECIFIED = 0;
-  MEDIA_MIME_TYPE_MP3 = 1;    // audio/mpeg
-  MEDIA_MIME_TYPE_M4A = 2;    // audio/mp4
-  MEDIA_MIME_TYPE_AAC = 3;    // audio/aac
-  MEDIA_MIME_TYPE_OGG = 4;    // audio/ogg
-  MEDIA_MIME_TYPE_WAV = 5;    // audio/wav
-  MEDIA_MIME_TYPE_FLAC = 6;   // audio/flac
-  MEDIA_MIME_TYPE_WMA = 7;    // audio/x-ms-wma
-  MEDIA_MIME_TYPE_AIFF = 8;   // audio/x-aiff
-  MEDIA_MIME_TYPE_MP4 = 9;    // video/mp4
-  MEDIA_MIME_TYPE_WEBM = 10;  // video/webm
-  MEDIA_MIME_TYPE_MKV = 11;   // video/x-matroska
-  MEDIA_MIME_TYPE_MOV = 12;   // video/quicktime
-  MEDIA_MIME_TYPE_M4V = 13;   // video/x-m4v
-  MEDIA_MIME_TYPE_WMV = 14;   // video/x-ms-wmv
-  MEDIA_MIME_TYPE_ASF = 15;   // video/x-ms-asf
-  MEDIA_MIME_TYPE_AVI = 16;   // video/x-msvideo
-  MEDIA_MIME_TYPE_MPG = 17;   // video/mpeg
-  MEDIA_MIME_TYPE_FLV = 18;   // video/x-flv
+  MEDIA_MIME_TYPE_MP3 = 1; // audio/mpeg
+  MEDIA_MIME_TYPE_M4A = 2; // audio/mp4
+  MEDIA_MIME_TYPE_AAC = 3; // audio/aac
+  MEDIA_MIME_TYPE_OGG = 4; // audio/ogg
+  MEDIA_MIME_TYPE_WAV = 5; // audio/wav
+  MEDIA_MIME_TYPE_FLAC = 6; // audio/flac
+  MEDIA_MIME_TYPE_WMA = 7; // audio/x-ms-wma
+  MEDIA_MIME_TYPE_AIFF = 8; // audio/x-aiff
+  MEDIA_MIME_TYPE_MP4 = 9; // video/mp4
+  MEDIA_MIME_TYPE_WEBM = 10; // video/webm
+  MEDIA_MIME_TYPE_MKV = 11; // video/x-matroska
+  MEDIA_MIME_TYPE_MOV = 12; // video/quicktime
+  MEDIA_MIME_TYPE_M4V = 13; // video/x-m4v
+  MEDIA_MIME_TYPE_WMV = 14; // video/x-ms-wmv
+  MEDIA_MIME_TYPE_ASF = 15; // video/x-ms-asf
+  MEDIA_MIME_TYPE_AVI = 16; // video/x-msvideo
+  MEDIA_MIME_TYPE_MPG = 17; // video/mpeg
+  MEDIA_MIME_TYPE_FLV = 18; // video/x-flv
 }
 
 // MediaRef references an audio or video recording (data: URIs are rejected;
