@@ -430,12 +430,17 @@ pub struct FineRef {
 /// `end_time == start_time` represents a documented instant; `end_time < start_time`
 /// is invalid. The Pydantic model carries a `kind: Literal\["track"\]` discriminator
 /// field; on the wire that role is played by the parent `SourceType` oneof tag.
+///
+/// DoclingDocument schema 1.13.0 (docling-core v2.110.0, upstream #1125) makes both
+/// times optional: a cue without timing has neither a start nor an end time, and a
+/// source with only one of them is invalid. Both fields are presence-tracked. An
+/// unset time is absent, not 0. A set 0 is an instant at the origin.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TrackSource {
-    #[prost(double, tag="1")]
-    pub start_time: f64,
-    #[prost(double, tag="2")]
-    pub end_time: f64,
+    #[prost(double, optional, tag="1")]
+    pub start_time: ::core::option::Option<f64>,
+    #[prost(double, optional, tag="2")]
+    pub end_time: ::core::option::Option<f64>,
     #[prost(string, optional, tag="3")]
     pub identifier: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, optional, tag="4")]
