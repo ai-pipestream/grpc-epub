@@ -16,7 +16,7 @@
 # Both base images are pinned by digest (the multi-arch index) as well as by
 # tag, so a rebuild gets the bytes that were tested; bump them on purpose.
 # ---------------------------------------------------------------------------
-FROM dhi.io/rust:1@sha256:ced2798b2c95e8cb814b6b0fb7eff29de1fac534076f2c103fdb99af6a71143c AS builder
+FROM dhi.io/rust:1@sha256:ecebb7cfc776a2cd649369ac6e4c985bcb424b7e12796559def8fd09a9e7f572 AS builder
 
 # The hardened toolchain image runs as a nonroot user; the build needs to
 # write only under /src and the cargo home, so give it a writable workspace.
@@ -45,7 +45,7 @@ RUN cargo build --release --locked
 # (`grpc.health.v1.Health/Check`, which this server registers) rather than a
 # Dockerfile HEALTHCHECK, because there is no shell here to run one with.
 # ---------------------------------------------------------------------------
-FROM dhi.io/debian-base:trixie-debian13@sha256:76217b8e9d0bdd993a11362216e7a7a4ed17a5dd409751b6fd18c01ecb5ed057
+FROM dhi.io/debian-base:trixie-debian13@sha256:91aacc159d3e46e693c01ff59352811352ebf87c9a1ad520e54684ef0fc4f008
 
 COPY --from=builder /src/target/release/grpc-epub /usr/local/bin/grpc-epub
 
