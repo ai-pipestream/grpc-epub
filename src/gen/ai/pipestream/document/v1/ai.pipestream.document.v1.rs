@@ -2862,6 +2862,356 @@ pub struct MediaMeta {
     /// The number of tokens the transcription model produced for this media.
     #[prost(uint64, optional, tag="9")]
     pub token_count: ::core::option::Option<u64>,
+    /// What the audio models that ran beside the transcript made of the media.
+    /// Each list holds one entry per model that ran, in the order the models
+    /// first reported. An empty list means no model of that kind was asked
+    /// for; a model that ran and found nothing still has its entry.
+    ///
+    /// The sound events (speech, music, an alarm) the media holds.
+    #[prost(message, repeated, tag="10")]
+    pub sound_events: ::prost::alloc::vec::Vec<SoundEventAnalysis>,
+    /// A voice print for every stretch of the media.
+    #[prost(message, repeated, tag="11")]
+    pub speaker_embeddings: ::prost::alloc::vec::Vec<SpeakerEmbeddingAnalysis>,
+    /// The language the media sounds like. A second reading beside the
+    /// transcription model's own: it never sets or changes the language of
+    /// the Document or of an item.
+    #[prost(message, repeated, tag="12")]
+    pub spoken_languages: ::prost::alloc::vec::Vec<SpokenLanguageAnalysis>,
+    /// A general audio embedding for every stretch of the media.
+    #[prost(message, repeated, tag="13")]
+    pub audio_embeddings: ::prost::alloc::vec::Vec<AudioEmbeddingAnalysis>,
+    /// A description in words of every stretch of the media. Not a transcript,
+    /// and never part of the Document's text items.
+    #[prost(message, repeated, tag="14")]
+    pub audio_captions: ::prost::alloc::vec::Vec<AudioCaptionAnalysis>,
+}
+/// SoundEventAnalysis is one audio event model's reading of a media: the
+/// sound classes it heard, summed over the media and window by window.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SoundEventAnalysis {
+    /// The collector that ran the model, and the model's id in `model`
+    /// ("ced-base").
+    #[prost(message, optional, tag="1")]
+    pub source: ::core::option::Option<CollectorSource>,
+    /// How many windows the model tagged. `windows` holds as many entries; a
+    /// reader that finds fewer has a document that lost some.
+    #[prost(uint32, tag="2")]
+    pub window_count: u32,
+    /// Audio the windows cover, in milliseconds, summed over channels.
+    #[prost(double, tag="3")]
+    pub tagged_duration_ms: f64,
+    /// Every class reported in at least one window, highest max_score first.
+    /// Empty when the model heard nothing it reports.
+    #[prost(message, repeated, tag="4")]
+    pub classes: ::prost::alloc::vec::Vec<SoundEventClass>,
+    /// The tagged windows, in time order per channel. They tile the decoded
+    /// audio with no gap and no overlap.
+    #[prost(message, repeated, tag="5")]
+    pub windows: ::prost::alloc::vec::Vec<SoundEventWindow>,
+}
+/// SoundEventClass is one class of an audio event model over a whole media.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SoundEventClass {
+    /// Index of the class in the model's label set (0 to 526 for the AudioSet
+    /// classes). Stable for a model: it, not the label, is the key.
+    #[prost(uint32, tag="1")]
+    pub class_index: u32,
+    /// The model's own name for the class: "Speech", "Dog", "Music".
+    #[prost(string, tag="2")]
+    pub label: ::prost::alloc::string::String,
+    /// Highest score the class reached in any window, in \[0, 1\].
+    #[prost(float, tag="3")]
+    pub max_score: f32,
+    /// The class's score averaged over every window, weighted by window
+    /// length, in \[0, 1\]. Windows that did not report the class count too, so
+    /// a sound heard once in a long recording has a low mean.
+    #[prost(float, tag="4")]
+    pub mean_score: f32,
+    /// Total length of the windows that reported the class, in milliseconds.
+    #[prost(double, tag="5")]
+    pub reported_duration_ms: f64,
+    /// Number of windows that reported the class.
+    #[prost(uint32, tag="6")]
+    pub reported_window_count: u32,
+}
+/// SoundEventWindow is what an audio event model heard in one stretch of a
+/// media.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SoundEventWindow {
+    /// Zero-based window index, counted per channel.
+    #[prost(uint32, tag="1")]
+    pub index: u32,
+    /// Where the window lies in the media. `track` and `speaker` stay unset.
+    #[prost(message, optional, tag="2")]
+    pub time: ::core::option::Option<TimeSpan>,
+    /// Zero-based source channel the window was decoded from; set only when
+    /// the channels were read one by one instead of mixed down.
+    #[prost(uint32, optional, tag="3")]
+    pub channel: ::core::option::Option<u32>,
+    /// The classes heard in the window, highest score first. Empty when no
+    /// class reached the requested score: the window was tagged and nothing
+    /// was heard.
+    #[prost(message, repeated, tag="4")]
+    pub tags: ::prost::alloc::vec::Vec<SoundEventTag>,
+}
+/// SoundEventTag is one class of an audio event model with its score for one
+/// window.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SoundEventTag {
+    /// Index of the class in the model's label set (SoundEventClass.class_index).
+    #[prost(uint32, tag="1")]
+    pub class_index: u32,
+    /// The model's own name for the class.
+    #[prost(string, tag="2")]
+    pub label: ::prost::alloc::string::String,
+    /// The model's probability that the class is present in the window, in
+    /// \[0, 1\]. Classes are scored independently and do not sum to 1.
+    #[prost(float, tag="3")]
+    pub score: f32,
+}
+/// SpeakerEmbeddingAnalysis is one speaker embedding model's voice prints
+/// for a media: a vector per window that is close for two stretches of one
+/// voice and far for two voices. The model embeds whatever a window holds,
+/// music and silence included.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SpeakerEmbeddingAnalysis {
+    /// The collector that ran the model, and the model's id in `model`
+    /// ("ecapa-voxceleb").
+    #[prost(message, optional, tag="1")]
+    pub source: ::core::option::Option<CollectorSource>,
+    /// How many windows the model embedded. `windows` holds as many entries; a
+    /// reader that finds fewer has a document that lost some.
+    #[prost(uint32, tag="2")]
+    pub window_count: u32,
+    /// Number of values in each embedding (192 for ECAPA).
+    #[prost(uint32, tag="3")]
+    pub dimensions: u32,
+    /// Audio the windows were cut from, in milliseconds, summed over channels.
+    /// Overlapping windows do not count their overlap twice.
+    #[prost(double, tag="4")]
+    pub embedded_duration_ms: f64,
+    /// Distance between the starts of two consecutive windows, in
+    /// milliseconds. Less than a window's length means the windows overlap.
+    #[prost(uint32, tag="5")]
+    pub hop_ms: u32,
+    /// The embedded windows, in time order per channel. The values are the
+    /// model's own output, not scaled to unit length: two embeddings of one
+    /// model compare by cosine similarity, and embeddings of different models
+    /// do not compare.
+    #[prost(message, repeated, tag="6")]
+    pub windows: ::prost::alloc::vec::Vec<MediaEmbeddingWindow>,
+}
+/// AudioEmbeddingAnalysis is one general audio embedding model's vectors for
+/// a media: a vector per window that is close for two stretches that sound
+/// alike, whatever they hold.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AudioEmbeddingAnalysis {
+    /// The collector that ran the model, and the model's id in `model`
+    /// ("clap-htsat-unfused").
+    #[prost(message, optional, tag="1")]
+    pub source: ::core::option::Option<CollectorSource>,
+    /// How many windows the model embedded. `windows` holds as many entries; a
+    /// reader that finds fewer has a document that lost some.
+    #[prost(uint32, tag="2")]
+    pub window_count: u32,
+    /// Number of values in each embedding (512 for CLAP).
+    #[prost(uint32, tag="3")]
+    pub dimensions: u32,
+    /// Audio the windows were cut from, in milliseconds, summed over channels.
+    /// Overlapping windows do not count their overlap twice.
+    #[prost(double, tag="4")]
+    pub embedded_duration_ms: f64,
+    /// Distance between the starts of two consecutive windows, in
+    /// milliseconds. Less than a window's length means the windows overlap.
+    #[prost(uint32, tag="5")]
+    pub hop_ms: u32,
+    /// The sample rate the audio was decoded at for the model, in Hz (48000
+    /// for CLAP). When MediaMeta.sample_rate_hz is lower, the model heard
+    /// nothing above half the media's own rate.
+    #[prost(uint32, tag="6")]
+    pub sample_rate_hz: u32,
+    /// The embedded windows, in time order per channel. The values have unit
+    /// length, so the dot product of two embeddings of one model is their
+    /// cosine similarity; embeddings of different models do not compare.
+    #[prost(message, repeated, tag="7")]
+    pub windows: ::prost::alloc::vec::Vec<MediaEmbeddingWindow>,
+}
+/// MediaEmbeddingWindow is the embedding of one stretch of a media. What the
+/// values mean, and how two of them compare, is the owning analysis's to
+/// say.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MediaEmbeddingWindow {
+    /// Zero-based window index, counted per channel.
+    #[prost(uint32, tag="1")]
+    pub index: u32,
+    /// Where the window lies in the media. `track` and `speaker` stay unset.
+    #[prost(message, optional, tag="2")]
+    pub time: ::core::option::Option<TimeSpan>,
+    /// Zero-based source channel the window was decoded from; set only when
+    /// the channels were read one by one instead of mixed down.
+    #[prost(uint32, optional, tag="3")]
+    pub channel: ::core::option::Option<u32>,
+    /// The embedding, as many values as the owning analysis's `dimensions`.
+    #[prost(float, repeated, tag="4")]
+    pub values: ::prost::alloc::vec::Vec<f32>,
+}
+/// AudioCaptionAnalysis is one audio caption model's descriptions of a media:
+/// a text per window, written by a model that heard that window and nothing
+/// else. The text is the model's own and is not checked against anything. It
+/// can be wrong about what it hears, and it is not a transcript: a model may
+/// quote what is said, paraphrase it or only say that someone speaks.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AudioCaptionAnalysis {
+    /// The collector that ran the model, and the model's id in `model`
+    /// ("qwen3-omni-captioner").
+    #[prost(message, optional, tag="1")]
+    pub source: ::core::option::Option<CollectorSource>,
+    /// How many windows the model described. `windows` holds as many entries;
+    /// a reader that finds fewer has a document that lost some.
+    #[prost(uint32, tag="2")]
+    pub window_count: u32,
+    /// Audio the captions describe, in milliseconds, summed over channels. It
+    /// can be less than the media's duration: a last stretch too short to
+    /// describe has no caption.
+    #[prost(double, tag="3")]
+    pub captioned_duration_ms: f64,
+    /// Length of the stretch one caption describes, in milliseconds.
+    #[prost(uint32, tag="4")]
+    pub window_ms: u32,
+    /// The most tokens one caption could run to.
+    #[prost(uint32, tag="5")]
+    pub max_tokens: u32,
+    /// Tokens the model wrote over all captions.
+    #[prost(uint64, tag="6")]
+    pub generated_tokens: u64,
+    /// Captions that stopped at max_tokens (AudioCaptionWindow.truncated).
+    #[prost(uint32, tag="7")]
+    pub truncated_count: u32,
+    /// The described windows, in time order per channel. They tile the audio.
+    #[prost(message, repeated, tag="8")]
+    pub windows: ::prost::alloc::vec::Vec<AudioCaptionWindow>,
+}
+/// AudioCaptionWindow is an audio caption model's description of one stretch
+/// of a media.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AudioCaptionWindow {
+    /// Zero-based window index, counted per channel.
+    #[prost(uint32, tag="1")]
+    pub index: u32,
+    /// Where the window lies in the media. `track` and `speaker` stay unset.
+    #[prost(message, optional, tag="2")]
+    pub time: ::core::option::Option<TimeSpan>,
+    /// Zero-based source channel the window was decoded from; set only when
+    /// the channels were read one by one instead of mixed down.
+    #[prost(uint32, optional, tag="3")]
+    pub channel: ::core::option::Option<u32>,
+    /// The description. Empty when the model wrote nothing.
+    #[prost(string, tag="4")]
+    pub text: ::prost::alloc::string::String,
+    /// Tokens the stretch of audio took in the model's context.
+    #[prost(uint32, tag="5")]
+    pub prompt_tokens: u32,
+    /// Tokens the model wrote.
+    #[prost(uint32, tag="6")]
+    pub generated_tokens: u32,
+    /// True when the model was still writing at the analysis's max_tokens:
+    /// `text` stops mid-thought.
+    #[prost(bool, tag="7")]
+    pub truncated: bool,
+}
+/// SpokenLanguageAnalysis is one spoken language model's reading of a media,
+/// from the sound alone: summed over the media and window by window. The
+/// model scores whatever a window holds, music and silence included, and a
+/// single window is often wrong; `languages` is the steadier reading.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SpokenLanguageAnalysis {
+    /// The collector that ran the model, and the model's id in `model`
+    /// ("voxlingua107-ecapa").
+    #[prost(message, optional, tag="1")]
+    pub source: ::core::option::Option<CollectorSource>,
+    /// How many windows the model scored. `windows` holds as many entries; a
+    /// reader that finds fewer has a document that lost some.
+    #[prost(uint32, tag="2")]
+    pub window_count: u32,
+    /// Audio the windows were cut from, in milliseconds, summed over channels.
+    /// Overlapping windows do not count their overlap twice.
+    #[prost(double, tag="3")]
+    pub scored_duration_ms: f64,
+    /// Every language reported in at least one window, highest mean_score
+    /// first. The first entry is the media's most likely language by this
+    /// model. Empty when there was no audio.
+    #[prost(message, repeated, tag="4")]
+    pub languages: ::prost::alloc::vec::Vec<SpokenLanguage>,
+    /// The scored windows, in time order per channel.
+    #[prost(message, repeated, tag="5")]
+    pub windows: ::prost::alloc::vec::Vec<SpokenLanguageWindow>,
+}
+/// SpokenLanguage is one language of a spoken language model over a whole
+/// media.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SpokenLanguage {
+    /// Index of the language in the model's label set (0 to 106 for
+    /// VoxLingua107). Stable for a model.
+    #[prost(uint32, tag="1")]
+    pub class_index: u32,
+    /// The model's own code for the language, as its publisher wrote it and
+    /// never rewritten: mostly ISO 639-1 ("en", "zh"), with three-letter codes
+    /// and older spellings ("iw" for Hebrew) where the publisher has them. Not
+    /// always the code a transcript item's language uses.
+    #[prost(string, tag="2")]
+    pub language: ::prost::alloc::string::String,
+    /// The model's own name for the language: "English".
+    #[prost(string, tag="3")]
+    pub name: ::prost::alloc::string::String,
+    /// The language's probability averaged over every window, each window
+    /// counting the same, in \[0, 1\]. Windows that did not report the language
+    /// count too.
+    #[prost(float, tag="4")]
+    pub mean_score: f32,
+    /// Highest probability the language reached in any window, in \[0, 1\].
+    #[prost(float, tag="5")]
+    pub max_score: f32,
+    /// Number of windows in which this was the most probable language.
+    #[prost(uint32, tag="6")]
+    pub top_window_count: u32,
+}
+/// SpokenLanguageWindow is the languages one stretch of a media sounds like.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SpokenLanguageWindow {
+    /// Zero-based window index, counted per channel.
+    #[prost(uint32, tag="1")]
+    pub index: u32,
+    /// Where the window lies in the media. `track` and `speaker` stay unset.
+    #[prost(message, optional, tag="2")]
+    pub time: ::core::option::Option<TimeSpan>,
+    /// Zero-based source channel the window was decoded from; set only when
+    /// the channels were read one by one instead of mixed down.
+    #[prost(uint32, optional, tag="3")]
+    pub channel: ::core::option::Option<u32>,
+    /// The most probable languages, most probable first.
+    #[prost(message, repeated, tag="4")]
+    pub scores: ::prost::alloc::vec::Vec<SpokenLanguageScore>,
+}
+/// SpokenLanguageScore is one language of a spoken language model with its
+/// probability for one window.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SpokenLanguageScore {
+    /// Index of the language in the model's label set
+    /// (SpokenLanguage.class_index).
+    #[prost(uint32, tag="1")]
+    pub class_index: u32,
+    /// The model's own code for the language (see SpokenLanguage.language).
+    #[prost(string, tag="2")]
+    pub language: ::prost::alloc::string::String,
+    /// The model's own name for the language.
+    #[prost(string, tag="3")]
+    pub name: ::prost::alloc::string::String,
+    /// The model's probability that the window is in this language, in
+    /// \[0, 1\]. The languages are exclusive: over all of a model's languages
+    /// the probabilities of a window sum to 1.
+    #[prost(float, tag="4")]
+    pub score: f32,
 }
 /// GenerationSource attributes model-generated content to its generation.
 #[derive(Clone, PartialEq, ::prost::Message)]
