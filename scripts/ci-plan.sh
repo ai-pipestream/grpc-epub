@@ -27,9 +27,10 @@
 # code.
 #
 #   scripts/ci-plan.sh              reads the variables below
-#   scripts/ci-plan.sh image BASE   prints only image=, for publish.yml: whether
+#   scripts/ci-plan.sh image BASE...
+#                                   prints only image=, for publish.yml: whether
 #                                   anything but documentation changed since
-#                                   the commit BASE
+#                                   one of the commits
 #   MAIN=main scripts/ci-plan.sh latest
 #                                   prints only latest=, for publish.yml: false
 #                                   when MAIN has newer code than HEAD, whose
@@ -62,7 +63,11 @@ code_since() {
 }
 
 if [ "${1:-}" = image ]; then
-  if code_since "${2:-}"; then echo image=true; else echo image=false; fi
+  shift
+  for base in "${@:-}"; do
+    if code_since "$base"; then echo image=true; exit 0; fi
+  done
+  echo image=false
   exit 0
 fi
 

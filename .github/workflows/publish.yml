@@ -54,15 +54,16 @@ jobs:
         id: changes
         env:
           GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
           base=
           if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = branch ]; then
-            # Not the push before this one: its own run may have failed.
+            # Not only the push before this one, whose own run may have failed.
             base=$(gh run list --workflow publish.yml --event push --branch "$GITHUB_REF_NAME" \
               --status success --limit 1 --json headSha --jq '.[].headSha')
           fi
-          scripts/ci-plan.sh image "$base" >> "$GITHUB_OUTPUT"
+          scripts/ci-plan.sh image "$base" "$BEFORE" >> "$GITHUB_OUTPUT"
       - name: Resolve the version
         id: version
         shell: bash
