@@ -35,8 +35,8 @@ struct Arrival(Instant);
 /// tonic starts its own timer for a call before the task that runs the handler
 /// gets its turn, which on a busy machine can be many milliseconds. A deadline
 /// counted from the handler's start would then come after tonic's. Give it to
-/// the server builder, `Server::builder().layer(InterceptorLayer::new(note_arrival))`:
-/// around a single service it runs as late as the handler.
+/// the server builder, as [`crate::service::server`] does: around a single
+/// service it runs as late as the handler.
 ///
 /// # Errors
 ///

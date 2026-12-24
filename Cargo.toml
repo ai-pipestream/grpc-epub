@@ -26,6 +26,8 @@ tonic = { version = "0.14.9", features = ["gzip", "zstd"] }
 tonic-health = "0.14.9"
 tonic-prost = "0.14.9"
 tonic-reflection = "0.14.9"
+# Names the type of the server builder; already under tonic.
+tower-layer = "0.3"
 # `default-features = false` plus `deflate` is the zip policy from
 # docs/design.md expressed as a build flag: store and deflate are decodable,
 # and every other method (bzip2, lzma, xz, zstd, ppmd, deflate64) plus AES

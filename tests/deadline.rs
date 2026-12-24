@@ -83,15 +83,18 @@ impl tower_service::Service<hyper::Request<tonic::body::Body>> for Untimed {
     }
 }
 
-/// A client of the harness's server over an [`Untimed`] connection.
+/// A client of the harness's server over an [`Untimed`] connection with a
+/// small window.
 async fn untimed_client(harness: &common::Harness) -> EpubParseServiceClient<Untimed> {
     let socket = tokio::net::TcpStream::connect(harness.addr)
         .await
         .expect("connect");
-    let (sender, connection) =
-        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(socket))
-            .await
-            .expect("handshake");
+    let (sender, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .initial_stream_window_size(WINDOW)
+        .initial_connection_window_size(WINDOW)
+        .handshake(TokioIo::new(socket))
+        .await
+        .expect("handshake");
     tokio::spawn(connection);
     let origin = format!("http://{}", harness.addr);
     EpubParseServiceClient::with_origin(Untimed(sender), origin.parse().expect("an address"))
@@ -411,6 +414,67 @@ async fn the_callers_deadline_ends_a_parse_in_progress() {
     assert_eq!(status.code(), Code::DeadlineExceeded, "{status:?}");
     assert!(status.message().contains("deadline"), "{status:?}");
     the_slot_is_free(&harness).await;
+}
+
+/// A whole book that its client did not read in time is dropped too, or a few
+/// calls nobody reads would hold more memory than any limit allows. The client
+/// is told that it did not get everything.
+#[tokio::test]
+async fn a_whole_book_that_is_not_read_in_time_ends_at_the_deadline() {
+    let harness = common::start_with_window(WINDOW).await;
+    let timeout = Duration::from_secs(3);
+    let mut request = Request::new(upload(common::long_book(3, 256 * 1024)));
+    request.set_timeout(timeout);
+    let mut client = untimed_client(&harness).await;
+    let started = Instant::now();
+    let mut stream = client
+        .parse_epub(request)
+        .await
+        .expect("open the call")
+        .into_inner();
+    wait_for(&harness.metrics, "the end of the parse", |now| {
+        now.parses_succeeded > 0
+    })
+    .await;
+    // Past the deadline as the server counts it, from the call's arrival.
+    tokio::time::sleep_until(started + timeout + Duration::from_millis(500)).await;
+    let status = loop {
+        match stream.message().await {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("the unread book was still there"),
+            Err(status) => break status,
+        }
+    };
+    assert_eq!(status.code(), Code::DeadlineExceeded, "{status:?}");
+}
+
+/// A client that stops reading ends its call, and hears so when it reads again:
+/// a book cut there must not look like a short one.
+#[tokio::test]
+async fn a_client_that_stops_reading_is_told_that_its_call_ended() {
+    let service = grpc_epub::EpubGrpc::with_metrics(Limits::default(), Metrics::new())
+        .with_consumer_stall(Duration::from_millis(300));
+    let harness = common::start_service(service).await;
+    let mut stream = untimed_client(&harness)
+        .await
+        .parse_epub(Request::new(upload(common::long_book(200, 64 * 1024))))
+        .await
+        .expect("open the call")
+        .into_inner();
+    wait_for(&harness.metrics, "the end of the parse", |now| {
+        now.parses_failed > 0
+    })
+    .await;
+    let mut chapters = 0;
+    let status = loop {
+        match stream.message().await {
+            Ok(Some(_)) => chapters += 1,
+            Ok(None) => panic!("the call ended well after {chapters} events"),
+            Err(status) => break status,
+        }
+    };
+    assert_eq!(status.code(), Code::DeadlineExceeded, "{status:?}");
+    assert!(status.message().contains("300 ms"), "{status:?}");
 }
 
 /// The last status waits for as long as the client keeps the call open. The

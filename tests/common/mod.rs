@@ -672,15 +672,13 @@ fn patch(archive: &mut [u8], name: &str, field: fn(&Header) -> usize, value: &[u
 use std::sync::Arc;
 
 use grpc_epub::Limits;
-use grpc_epub::deadline::note_arrival;
 use grpc_epub::metrics::Metrics;
 use grpc_epub::proto::v1 as pb;
 use grpc_epub::proto::v1::epub_parse_service_client::EpubParseServiceClient;
 use grpc_epub::proto::v1::epub_parse_service_server::{EpubParseService, EpubParseServiceServer};
 use grpc_epub::service::EpubGrpc;
 use tokio_stream::wrappers::TcpListenerStream;
-use tonic::service::InterceptorLayer;
-use tonic::transport::{Channel, Endpoint, Server};
+use tonic::transport::{Channel, Endpoint};
 
 /// A running server plus a client connected to it.
 pub struct Harness {
@@ -754,8 +752,8 @@ pub async fn serve_on<S: EpubParseService>(
     let addr = listener.local_addr().expect("local address");
 
     tokio::spawn(async move {
-        Server::builder()
-            .layer(InterceptorLayer::new(note_arrival))
+        // tonic's own window, and everything else as in the binary.
+        grpc_epub::service::server(1024 * 1024)
             .add_service(service)
             .serve_with_incoming(TcpListenerStream::new(listener))
             .await
