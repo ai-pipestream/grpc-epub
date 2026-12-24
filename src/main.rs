@@ -13,8 +13,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use tonic::service::InterceptorLayer;
 use tonic::transport::Server;
 
+use grpc_epub::deadline::note_arrival;
 use grpc_epub::limits::Limits;
 use grpc_epub::metrics::{self, Metrics};
 use grpc_epub::proto::{self, v1 as pb};
@@ -141,6 +143,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .initial_stream_window_size(window)
         .initial_connection_window_size(window)
         .max_concurrent_streams(1024)
+        .layer(InterceptorLayer::new(note_arrival))
         .add_service(health_service)
         .add_service(reflection)
         .add_service(epub)

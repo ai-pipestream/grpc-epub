@@ -12,8 +12,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use tokio::time::Instant;
-use tonic::Status;
-use tonic::metadata::MetadataMap;
+use tonic::{Request, Status};
 
 /// The request header that carries a caller's deadline.
 const TIMEOUT_HEADER: &str = "grpc-timeout";
@@ -27,6 +26,27 @@ const MAX_DIGITS: usize = 8;
 /// It is never more than a tenth of the time the caller gave.
 const ANSWER_EARLY: Duration = Duration::from_millis(5);
 
+/// When a call reached the server.
+#[derive(Clone, Copy, Debug)]
+struct Arrival(Instant);
+
+/// An interceptor for the whole server that notes when each call arrived.
+///
+/// tonic starts its own timer for a call before the task that runs the handler
+/// gets its turn, which on a busy machine can be many milliseconds. A deadline
+/// counted from the handler's start would then come after tonic's. Give it to
+/// the server builder, `Server::builder().layer(InterceptorLayer::new(note_arrival))`:
+/// around a single service it runs as late as the handler.
+///
+/// # Errors
+///
+/// None.
+#[allow(clippy::result_large_err)] // The signature is tonic's.
+pub fn note_arrival(mut request: Request<()>) -> Result<Request<()>, Status> {
+    request.extensions_mut().insert(Arrival(Instant::now()));
+    Ok(request)
+}
+
 /// When a call's caller stops waiting for it, if it said.
 #[derive(Clone, Copy, Debug)]
 pub struct CallDeadline {
@@ -37,14 +57,15 @@ pub struct CallDeadline {
 }
 
 impl CallDeadline {
-    /// Read the deadline from a request's headers, counting from now.
+    /// Read the deadline from a request's headers, counting from its arrival,
+    /// or from now on a server without [`note_arrival`].
     ///
     /// # Errors
     ///
     /// `INVALID_ARGUMENT` when the header is there and is not a gRPC timeout:
     /// the caller asked for a bound, and running without one is not it.
-    pub fn from_metadata(metadata: &MetadataMap) -> Result<Self, Status> {
-        let Some(value) = metadata.get(TIMEOUT_HEADER) else {
+    pub fn of<T>(request: &Request<T>) -> Result<Self, Status> {
+        let Some(value) = request.metadata().get(TIMEOUT_HEADER) else {
             return Ok(Self {
                 at: None,
                 early: Duration::ZERO,
@@ -56,8 +77,12 @@ impl CallDeadline {
                  one of the units H, M, S, m, u, n"
             ))
         })?;
+        let arrival = request
+            .extensions()
+            .get()
+            .map_or_else(Instant::now, |&Arrival(at)| at);
         Ok(Self {
-            at: Some(Instant::now() + timeout),
+            at: Some(arrival + timeout),
             early: ANSWER_EARLY.min(timeout / 10),
         })
     }
@@ -152,19 +177,24 @@ mod tests {
 
     #[test]
     fn the_longest_timeout_can_be_added_to_now() {
-        let mut metadata = MetadataMap::new();
-        metadata.insert(TIMEOUT_HEADER, "99999999H".parse().expect("a header value"));
-        let deadline = CallDeadline::from_metadata(&metadata).expect("a timeout");
+        let deadline = CallDeadline::of(&request("99999999H")).expect("a timeout");
         assert!(deadline.at().expect("a deadline") > Instant::now());
+    }
+
+    /// A request with this timeout.
+    fn request(timeout: &str) -> Request<()> {
+        let mut request = Request::new(());
+        request
+            .metadata_mut()
+            .insert(TIMEOUT_HEADER, timeout.parse().expect("a header value"));
+        request
     }
 
     /// How long a call with this timeout lets work run that never ends, and
     /// the status it ends with.
     async fn time_allowed(timeout: &str) -> (Duration, Status) {
-        let mut metadata = MetadataMap::new();
-        metadata.insert(TIMEOUT_HEADER, timeout.parse().expect("a header value"));
         let start = Instant::now();
-        let deadline = CallDeadline::from_metadata(&metadata).expect("a timeout");
+        let deadline = CallDeadline::of(&request(timeout)).expect("a timeout");
         let status = deadline
             .bound("in a test", std::future::pending::<Result<(), Status>>())
             .await
@@ -186,5 +216,14 @@ mod tests {
                 "{timeout}: {allowed:?}"
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_deadline_counts_from_the_arrival() {
+        let arrived = Instant::now();
+        let request = note_arrival(request("1S")).expect("an arrival");
+        tokio::time::advance(Duration::from_millis(400)).await;
+        let deadline = CallDeadline::of(&request).expect("a timeout");
+        assert_eq!(deadline.at(), Some(arrived + Duration::from_secs(1)));
     }
 }

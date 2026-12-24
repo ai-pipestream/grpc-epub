@@ -672,11 +672,14 @@ fn patch(archive: &mut [u8], name: &str, field: fn(&Header) -> usize, value: &[u
 use std::sync::Arc;
 
 use grpc_epub::Limits;
+use grpc_epub::deadline::note_arrival;
 use grpc_epub::metrics::Metrics;
 use grpc_epub::proto::v1 as pb;
 use grpc_epub::proto::v1::epub_parse_service_client::EpubParseServiceClient;
+use grpc_epub::proto::v1::epub_parse_service_server::{EpubParseService, EpubParseServiceServer};
 use grpc_epub::service::EpubGrpc;
 use tokio_stream::wrappers::TcpListenerStream;
+use tonic::service::InterceptorLayer;
 use tonic::transport::{Channel, Endpoint, Server};
 
 /// A running server plus a client connected to it.
@@ -735,15 +738,24 @@ async fn start_inner(limits: Limits, window: Option<u32>) -> Harness {
 }
 
 async fn serve(service: EpubGrpc, window: Option<u32>) -> Harness {
+    let metrics: Arc<Metrics> = service.metrics();
+    serve_on(service.into_service(), metrics, window).await
+}
+
+/// Start a server around `service`, whose counters are `metrics`.
+pub async fn serve_on<S: EpubParseService>(
+    service: EpubParseServiceServer<S>,
+    metrics: Arc<Metrics>,
+    window: Option<u32>,
+) -> Harness {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind ephemeral port");
     let addr = listener.local_addr().expect("local address");
 
-    let metrics: Arc<Metrics> = service.metrics();
-    let service = service.into_service();
     tokio::spawn(async move {
         Server::builder()
+            .layer(InterceptorLayer::new(note_arrival))
             .add_service(service)
             .serve_with_incoming(TcpListenerStream::new(listener))
             .await

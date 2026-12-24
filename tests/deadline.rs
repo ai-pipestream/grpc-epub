@@ -17,10 +17,11 @@ use grpc_epub::limits::Effective;
 use grpc_epub::metrics::{Metrics, Snapshot};
 use grpc_epub::proto::v1 as pb;
 use grpc_epub::proto::v1::epub_parse_service_client::EpubParseServiceClient;
+use grpc_epub::proto::v1::epub_parse_service_server::{EpubParseService, EpubParseServiceServer};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
-use tonic::{Code, Request};
+use tonic::{Code, Request, Response, Status, Streaming};
 
 /// Size of the one large entry, far more than a parse may read after its
 /// client has gone.
@@ -388,6 +389,38 @@ async fn the_callers_deadline_ends_a_parse_in_progress() {
     the_slot_is_free(&harness).await;
 }
 
+/// The last status waits for as long as the client keeps the call open. The
+/// parse slot and the upload's share of the budget do not wait with it.
+#[tokio::test]
+async fn a_status_nobody_reads_holds_no_slot_and_no_budget() {
+    let book = common::long_book(40, 256 * 1024);
+    let size = book.len() as u64;
+    let service = grpc_epub::EpubGrpc::with_metrics(
+        Limits {
+            max_concurrent_parses: 1,
+            max_document_bytes: size,
+            // Room for this book once.
+            max_buffered_upload_bytes: size * 3 / 2,
+            ..Limits::default()
+        },
+        Metrics::new(),
+    );
+    let harness = common::start_service(service).await;
+    let mut request = Request::new(upload(book.clone()));
+    request.set_timeout(Duration::from_secs(2));
+    let mut client = untimed_client(&harness).await;
+    let unread = client.parse_epub(request).await.expect("the call opens");
+    wait_for(&harness.metrics, "the deadline", |now| {
+        now.parses_failed > 0
+    })
+    .await;
+
+    tokio::time::timeout(PATIENCE, harness.parse_ok(&book))
+        .await
+        .expect("the slot was not given back");
+    drop(unread);
+}
+
 /// A call whose deadline passes while it waits its turn is told so, and gives
 /// back the upload it was holding.
 #[tokio::test]
@@ -443,6 +476,49 @@ async fn the_callers_deadline_ends_the_wait_for_options() {
         .expect_err("no options ever come");
     assert_eq!(status.code(), Code::DeadlineExceeded, "{status:?}");
     assert!(status.message().contains("options"), "{status:?}");
+}
+
+/// The service on a machine so busy that a handler gets its turn long after
+/// its call arrived.
+struct Late(grpc_epub::EpubGrpc);
+
+#[tonic::async_trait]
+impl EpubParseService for Late {
+    type ParseEpubStream = <grpc_epub::EpubGrpc as EpubParseService>::ParseEpubStream;
+
+    async fn parse_epub(
+        &self,
+        request: Request<Streaming<pb::ParseEpubRequest>>,
+    ) -> Result<Response<Self::ParseEpubStream>, Status> {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        self.0.parse_epub(request).await
+    }
+
+    async fn get_service_info(
+        &self,
+        request: Request<pb::GetServiceInfoRequest>,
+    ) -> Result<Response<pb::GetServiceInfoResponse>, Status> {
+        self.0.get_service_info(request).await
+    }
+}
+
+/// The deadline counts from the call's arrival, as tonic's own timer does.
+/// Counted from the handler's start it would come after that timer, which
+/// answers `CANCELLED`.
+#[tokio::test]
+async fn a_handler_that_starts_late_still_answers_first() {
+    let service = grpc_epub::EpubGrpc::new(Limits::default());
+    let metrics = service.metrics();
+    let server = EpubParseServiceServer::new(Late(service));
+    let harness = common::serve_on(server, metrics, None).await;
+    let mut request = Request::new(tokio_stream::pending());
+    request.set_timeout(Duration::from_secs(1));
+    let status = untimed_client(&harness)
+        .await
+        .parse_epub(request)
+        .await
+        .expect_err("no options ever come");
+    assert_eq!(status.code(), Code::DeadlineExceeded, "{status:?}");
 }
 
 /// An upload that never finishes ends at the caller's deadline too.

@@ -203,7 +203,7 @@ impl pb::epub_parse_service_server::EpubParseService for EpubGrpc {
         &self,
         request: Request<Streaming<pb::ParseEpubRequest>>,
     ) -> Result<Response<Self::ParseEpubStream>, Status> {
-        let deadline = CallDeadline::from_metadata(request.metadata())?;
+        let deadline = CallDeadline::of(&request)?;
         let mut inbound = request.into_inner();
         let clock = UploadClock::start(self.idle_timeout, self.upload_timeout);
 
