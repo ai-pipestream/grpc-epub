@@ -104,7 +104,12 @@ const MAX_QUOTED_CHARS: usize = 120;
 /// channel. Everything stays in memory; nothing is written anywhere.
 #[must_use]
 pub fn run(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> Outcome {
-    match parse(bytes, limits, metrics, sink) {
+    let parsed = parse(bytes, limits, metrics, sink).map_err(|abort| match abort {
+        // What is wrong with the book is no answer to a call that is over.
+        Abort::Failed(status) => sink.check().err().unwrap_or(Abort::Failed(status)),
+        abort => abort,
+    });
+    match parsed {
         Ok(()) => Outcome::Complete,
         Err(Abort::Gone) => Outcome::Abandoned,
         Err(Abort::Stalled) => Outcome::Stalled(Box::new(Status::deadline_exceeded(format!(

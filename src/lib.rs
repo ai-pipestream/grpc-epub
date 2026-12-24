@@ -50,6 +50,7 @@ pub mod limits;
 pub mod metrics;
 pub mod nav;
 pub mod opf;
+pub mod outbox;
 pub mod proto;
 pub mod service;
 pub mod sink;

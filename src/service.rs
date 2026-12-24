@@ -32,20 +32,45 @@
 //! is CPU-bound and would otherwise occupy an async worker for the length of a
 //! book. [`crate::extract::Sink`] carries backpressure across that boundary:
 //! the outbound channel is bounded, and the blocking thread waits on it, so a
-//! slow reader slows the parser rather than growing a queue behind it.
+//! slow reader slows the parser rather than growing a queue behind it. What a
+//! client has not read when its call runs out of time is dropped; see
+//! [`crate::outbox`].
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
-use tokio_stream::wrappers::ReceiverStream;
+use tonic::service::InterceptorLayer;
+use tonic::transport::Server;
 use tonic::{Request, Response, Status, Streaming};
+use tower_layer::{Identity, Stack};
 
-use crate::deadline::CallDeadline;
+use crate::deadline::{CallDeadline, note_arrival};
 use crate::extract::{self, Outcome, Sink};
 use crate::limits::Limits;
 use crate::metrics::Metrics;
+use crate::outbox::{Outbox, outbox};
 use crate::proto::v1 as pb;
+
+/// The server every call goes through, with `window` as the HTTP/2 window of a
+/// stream and of a connection.
+///
+/// It notes when each call arrives, which the deadlines count from. The binary
+/// and the tests both start from here, so that neither can leave that out.
+pub fn server(window: u32) -> Server<Stack<InterceptorLayer<NoteArrival>, Identity>> {
+    Server::builder()
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(60)))
+        .http2_keepalive_interval(Some(Duration::from_secs(30)))
+        .http2_keepalive_timeout(Some(Duration::from_secs(10)))
+        .initial_stream_window_size(window)
+        .initial_connection_window_size(window)
+        .max_concurrent_streams(1024)
+        .layer(InterceptorLayer::new(note_arrival as NoteArrival))
+}
+
+/// The type of [`note_arrival`].
+pub type NoteArrival = fn(Request<()>) -> Result<Request<()>, Status>;
 
 /// Events buffered on the outbound channel before the parser has to wait.
 ///
@@ -105,6 +130,8 @@ pub struct EpubGrpc {
     upload_budget: Arc<tokio::sync::Semaphore>,
     /// Longest wait for the next request frame before the call is ended.
     idle_timeout: Duration,
+    /// How long a parse waits for its client to make room for an event.
+    consumer_stall: Duration,
     /// Longest a call's whole upload may take before the call is ended.
     upload_timeout: Duration,
 }
@@ -143,6 +170,7 @@ impl EpubGrpc {
                     .min(tokio::sync::Semaphore::MAX_PERMITS),
             )),
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            consumer_stall: CONSUMER_STALL,
             upload_timeout: DEFAULT_UPLOAD_TIMEOUT,
         }
     }
@@ -155,6 +183,14 @@ impl EpubGrpc {
     #[must_use]
     pub fn with_idle_timeout(mut self, timeout: Duration) -> Self {
         self.idle_timeout = timeout.max(Duration::from_millis(1));
+        self
+    }
+
+    /// Override how long a parse waits for a client that takes no events
+    /// before it ends the call.
+    #[must_use]
+    pub fn with_consumer_stall(mut self, stall: Duration) -> Self {
+        self.consumer_stall = stall.max(Duration::from_millis(1));
         self
     }
 
@@ -197,7 +233,7 @@ impl EpubGrpc {
 
 #[tonic::async_trait]
 impl pb::epub_parse_service_server::EpubParseService for EpubGrpc {
-    type ParseEpubStream = ReceiverStream<Result<pb::ParseEpubResponse, Status>>;
+    type ParseEpubStream = Outbox;
 
     async fn parse_epub(
         &self,
@@ -256,6 +292,8 @@ impl pb::epub_parse_service_server::EpubParseService for EpubGrpc {
         let metrics = Arc::clone(&self.metrics);
         let (tx, rx) = mpsc::channel(OUTBOUND_BUFFER);
         let supervisor = tx.clone();
+        let stall = self.consumer_stall;
+        let (stream, mut cutter) = outbox(rx);
 
         // Built here rather than inside the parse so the cost of the option is
         // visible: no fold, no allocation, and the emission path is unchanged.
@@ -264,7 +302,7 @@ impl pb::epub_parse_service_server::EpubParseService for EpubGrpc {
             .then(crate::document_fold::DocumentFold::for_this_build);
 
         let handle = tokio::task::spawn_blocking(move || {
-            let sink = Sink::new(tx, CONSUMER_STALL, fold).with_deadline(deadline.at());
+            let sink = Sink::new(tx, stall, fold).with_deadline(deadline.at());
             extract::run(&bytes, &effective, &metrics, &sink)
         });
 
@@ -283,7 +321,13 @@ impl pb::epub_parse_service_server::EpubParseService for EpubGrpc {
                     metrics.parse_abandoned();
                     None
                 }
-                Ok(Outcome::Stalled(status) | Outcome::Failed(status)) => {
+                Ok(Outcome::Stalled(status)) => {
+                    // Its events are dropped, and so are the slot and the
+                    // upload, which nothing after this needs.
+                    metrics.parse_failed();
+                    return cutter.cut(*status);
+                }
+                Ok(Outcome::Failed(status)) => {
                     metrics.parse_failed();
                     Some(*status)
                 }
@@ -298,12 +342,30 @@ impl pb::epub_parse_service_server::EpubParseService for EpubGrpc {
             drop(upload);
             // Freed first: a stalled client may never make room for the
             // status, and the slot and the budget must not wait on it.
-            if let Some(status) = status {
-                end_with(&supervisor, status).await;
+            let out_of_time = async {
+                match deadline.at() {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let read_to_the_end = async {
+                if let Some(status) = status {
+                    end_with(&supervisor, status).await;
+                }
+                // The stream ends once the last sender is gone.
+                drop(supervisor);
+                cutter.closed().await;
+            };
+            tokio::select! {
+                biased;
+                () = out_of_time => cutter.cut(Status::deadline_exceeded(
+                    "the call's deadline passed before the client had read the whole book",
+                )),
+                () = read_to_the_end => {}
             }
         });
 
-        Ok(Response::new(ReceiverStream::new(rx)))
+        Ok(Response::new(stream))
     }
 
     async fn get_service_info(
@@ -521,8 +583,8 @@ fn after(wait: Duration) -> tokio::time::Instant {
 
 /// End a response stream with `status`, once its client has made room for it.
 ///
-/// This waits for as long as the stream is open and holds nothing but the
-/// status. Giving up earlier would end a cut-off book like a whole one.
+/// This waits for as long as the stream is open. Giving up earlier would end a
+/// cut-off book like a whole one.
 async fn end_with(tx: &mpsc::Sender<Result<pb::ParseEpubResponse, Status>>, status: Status) {
     // The only failure is a client that has gone, which needs no status.
     let _ = tx.send(Err(status)).await;
