@@ -35,6 +35,10 @@
 #                                   when MAIN has newer code than HEAD, whose
 #                                   own run names the image, so that a slow run
 #                                   does not put an old image back
+#   scripts/ci-plan.sh version 1.2.3
+#                                   for publish.yml: fails unless the tag v1.2.3
+#                                   is at HEAD, so that a version names one
+#                                   commit's image, whichever run is last
 set -euo pipefail
 
 none=0000000000000000000000000000000000000000 # What GitHub sends for a new branch.
@@ -69,6 +73,18 @@ if [ "${1:-}" = latest ]; then
     echo latest=false
   else
     echo latest=true
+  fi
+  exit 0
+fi
+
+if [ "${1:-}" = version ]; then
+  tag=refs/tags/v${2:?}
+  # An annotated tag is an object of its own; ^{} is the commit it is for.
+  refs=$(git ls-remote origin "$tag" "$tag^{}")
+  commit=$(printf '%s\n' "$refs" | sort -k2 | tail -n 1 | cut -f1)
+  if [ "$commit" != "$(git rev-parse HEAD)" ]; then
+    echo "v$2 is ${commit:-no tag}, and not this commit, whose image cannot have that name" >&2
+    exit 1
   fi
   exit 0
 fi

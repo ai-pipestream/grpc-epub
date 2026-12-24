@@ -158,7 +158,30 @@ git checkout --quiet "$code"
 latest latest=true "the newest code"
 git checkout --quiet "$text"
 latest latest=false "newer code on main"
+
+# version WANT VERSION NAME, with HEAD as it is and the tags at the origin.
+version() {
+  local got=0
+  bash "$plan" version "$2" 2>/dev/null || got=$?
+  if [ "$got" != "$1" ]; then
+    echo "FAIL: version, $3: want $1, got $got" >&2
+    failed=1
+  fi
+}
+version 1 1.0.0 "no such tag"
+git tag v1.0.0; git tag --annotate --message release v1.1.0; git tag v1.1.0-rc
+git push --quiet origin v1.0.0 v1.1.0 v1.1.0-rc
+version 0 1.0.0 "a tag at this commit"
+version 0 1.1.0 "an annotated tag"
+version 1 1.1 "the beginning of a tag"
+git push --quiet origin "+$code:refs/tags/v1.0.0"
+version 1 1.0.0 "a tag that was moved"
+git tag --force --annotate --message release v1.1.0 "$code" > /dev/null
+git push --quiet --force origin v1.1.0
+version 1 1.1.0 "an annotated tag that was moved"
+
 git remote set-url origin "$dir/gone"
 latest "exit 128" "main cannot be read"
+version 128 1.0.0 "the tags cannot be read"
 
 exit "$failed"
