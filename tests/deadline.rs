@@ -128,6 +128,30 @@ fn an_entry_stops_inflating_once_the_client_has_gone() {
     assert!(read <= ONE_READ, "{read} bytes were read for nobody");
 }
 
+/// Nobody is told that a book is broken once the call is over: the parse may
+/// have waited for a thread until then.
+#[test]
+fn a_broken_book_is_no_answer_after_the_call_has_ended() {
+    let metrics = Metrics::new();
+    let broken = |sink: &Sink| extract::run(b"", &Effective::default(), &metrics, sink);
+    let (tx, rx) = mpsc::channel(1);
+    let sink = Sink::new(tx, PATIENCE, None);
+    let outcome = broken(&sink);
+    assert!(
+        matches!(&outcome, Outcome::Failed(status) if status.code() == Code::InvalidArgument),
+        "{outcome:?}"
+    );
+    let sink = sink.with_deadline(Some(Instant::now()));
+    let outcome = broken(&sink);
+    assert!(
+        matches!(&outcome, Outcome::Failed(status) if status.code() == Code::DeadlineExceeded),
+        "{outcome:?}"
+    );
+    drop(rx);
+    let outcome = broken(&sink);
+    assert!(matches!(outcome, Outcome::Abandoned), "{outcome:?}");
+}
+
 /// So does a deadline that has passed, and the call says why it ended.
 #[test]
 fn an_entry_stops_inflating_once_the_deadline_has_passed() {
