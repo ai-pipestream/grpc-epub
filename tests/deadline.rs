@@ -457,7 +457,7 @@ async fn a_client_that_stops_reading_is_told_that_its_call_ended() {
     let harness = common::start_service(service).await;
     let mut stream = untimed_client(&harness)
         .await
-        .parse_epub(Request::new(upload(common::long_book(200, 64 * 1024))))
+        .parse_epub(Request::new(upload(common::long_book(40, 256 * 1024))))
         .await
         .expect("open the call")
         .into_inner();
@@ -475,6 +475,41 @@ async fn a_client_that_stops_reading_is_told_that_its_call_ended() {
     };
     assert_eq!(status.code(), Code::DeadlineExceeded, "{status:?}");
     assert!(status.message().contains("300 ms"), "{status:?}");
+    // Four or so that the transport had taken already. The four that waited
+    // behind them are dropped.
+    assert!(chapters <= 5, "{chapters} events came after the cut");
+}
+
+/// A client that keeps a whole book open without reading it, and without a
+/// deadline, keeps its own events and nothing that others wait for.
+#[tokio::test]
+async fn a_book_nobody_reads_holds_no_slot_and_no_budget() {
+    let book = common::long_book(3, 256 * 1024);
+    let size = book.len() as u64;
+    let service = grpc_epub::EpubGrpc::with_metrics(
+        Limits {
+            max_concurrent_parses: 1,
+            max_document_bytes: size,
+            // Room for this book once.
+            max_buffered_upload_bytes: size * 3 / 2,
+            ..Limits::default()
+        },
+        Metrics::new(),
+    );
+    let harness = common::start_service(service).await;
+    let mut client = untimed_client(&harness).await;
+    let unread = client
+        .parse_epub(Request::new(upload(book.clone())))
+        .await
+        .expect("the call opens");
+    wait_for(&harness.metrics, "the end of the parse", |now| {
+        now.parses_succeeded > 0
+    })
+    .await;
+    tokio::time::timeout(PATIENCE, harness.parse_ok(&book))
+        .await
+        .expect("the slot or the budget was not given back");
+    drop(unread);
 }
 
 /// The last status waits for as long as the client keeps the call open. The

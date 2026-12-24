@@ -26,8 +26,8 @@ pub enum Outcome {
     Abandoned,
     /// The client is still there but took nothing for the whole stall
     /// window, so the book was cut short. The call must end with this
-    /// DEADLINE_EXCEEDED status: a reader that is slow rather than gone
-    /// drains what was buffered and must not then see a clean end.
+    /// DEADLINE_EXCEEDED status: what was buffered is dropped, and a reader
+    /// that is slow rather than gone must not then see a clean end.
     Stalled(Box<Status>),
     /// The call must end with this gRPC status.
     Failed(Box<Status>),

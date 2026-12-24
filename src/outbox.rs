@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 use tokio_stream::Stream;
 use tonic::Status;
 
@@ -96,10 +97,45 @@ impl Cutter {
         }
     }
 
-    /// Wait until the call is over and its stream dropped.
-    pub(crate) async fn closed(&mut self) {
-        // Nothing is ever sent; the error is the news.
-        let _ = (&mut self.open).await;
+    /// End a call whose parse is over: say `status` once the client has made
+    /// room for it, and wait until the client has everything or has gone. What
+    /// it has not read by `deadline` is dropped.
+    ///
+    /// `events` is the last sender. The stream ends well once it is gone.
+    pub(crate) async fn see_out(
+        mut self,
+        events: mpsc::Sender<Message>,
+        status: Option<Status>,
+        deadline: Option<Instant>,
+    ) {
+        // Out here, because it must outlive the cut: `select!` drops the
+        // future that lost first, and a reader that looks in between would
+        // take a stream without senders for a book that ended well.
+        let mut events = Some(events);
+        let out_of_time = async {
+            match deadline {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        let read_to_the_end = async {
+            if let (Some(status), Some(events)) = (status, &events) {
+                // This waits for as long as the stream is open: giving up
+                // earlier would end a cut-off book like a whole one. The only
+                // failure is a client that has gone, which needs no status.
+                let _ = events.send(Err(status)).await;
+            }
+            drop(events.take());
+            // Nothing is ever sent; the error is the news.
+            let _ = (&mut self.open).await;
+        };
+        tokio::select! {
+            biased;
+            () = out_of_time => self.cut(Status::deadline_exceeded(
+                "the call's deadline passed before the client had read the whole book",
+            )),
+            () = read_to_the_end => {}
+        }
     }
 }
 
@@ -135,6 +171,7 @@ impl Drop for Outbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use tokio_stream::StreamExt;
     use tonic::Code;
 
@@ -188,10 +225,53 @@ mod tests {
     #[tokio::test]
     async fn a_dropped_stream_closes_the_channel_and_tells_the_cutter() {
         let (tx, rx) = mpsc::channel(4);
-        let (stream, mut cutter) = outbox(rx);
+        let (stream, cutter) = outbox(rx);
         tx.send(event()).await.expect("room");
         drop(stream);
         assert!(tx.is_closed());
-        cutter.closed().await;
+        cutter.see_out(tx, None, None).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_reads_late_still_gets_the_status() {
+        let (tx, rx) = mpsc::channel(1);
+        let (mut stream, cutter) = outbox(rx);
+        tx.send(event()).await.expect("room for one event");
+        let late = Status::deadline_exceeded("cut short");
+        let ending = tokio::spawn(cutter.see_out(tx, Some(late), None));
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert!(stream.next().await.expect("the event").is_ok());
+        let last = stream.next().await.expect("not a clean end");
+        assert_eq!(last.expect_err("the status").code(), Code::DeadlineExceeded);
+        assert!(stream.next().await.is_none());
+        drop(stream);
+        ending.await.expect("no panic");
+    }
+
+    /// The reader here looks all the time, as one on another core may at the
+    /// moment the deadline passes.
+    #[tokio::test]
+    async fn a_reader_never_sees_a_cut_book_end_well() {
+        let passed = Instant::now();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        for round in 0..2000 {
+            let (tx, rx) = mpsc::channel(1);
+            let (mut stream, cutter) = outbox(rx);
+            let (ready, begin) = oneshot::channel();
+            let reader = std::thread::spawn(move || {
+                let mut context = Context::from_waker(Waker::noop());
+                ready.send(()).expect("the test waits");
+                loop {
+                    if let Poll::Ready(end) = Pin::new(&mut stream).poll_next(&mut context) {
+                        return end;
+                    }
+                }
+            });
+            begin.await.expect("the reader runs");
+            let status = Status::internal("the parse failed");
+            cutter.see_out(tx, Some(status), Some(passed)).await;
+            let end = reader.join().expect("no panic");
+            assert!(matches!(end, Some(Err(_))), "round {round}: {end:?}");
+        }
     }
 }

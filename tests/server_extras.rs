@@ -14,7 +14,7 @@ use grpc_epub::service::EpubGrpc;
 use grpc_epub::{Limits, proto};
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
-use tonic::transport::{Channel, Endpoint, Server};
+use tonic::transport::{Channel, Endpoint};
 
 /// Start a server carrying the same service set as the binary.
 async fn start_full_server() -> SocketAddr {
@@ -32,7 +32,7 @@ async fn start_full_server() -> SocketAddr {
         .expect("reflection");
 
     tokio::spawn(async move {
-        Server::builder()
+        grpc_epub::service::server(1 << 20)
             .add_service(health_service)
             .add_service(reflection)
             .add_service(EpubGrpc::new(Limits::default()).into_service())

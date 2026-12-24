@@ -69,7 +69,8 @@ service EpubParseService {
   //                       or a compression method outside store and deflate
   //   DEADLINE_EXCEEDED   the deadline the caller set on the call passed
   //                       during the upload, the wait for a parse slot or
-  //                       the parse, no request frame arrived within the
+  //                       the parse, or before the client had read the whole
+  //                       book, no request frame arrived within the
   //                       server's idle timeout, or the client took no
   //                       response event for 30 s while the book was being
   //                       sent, so the events it did receive are not the
