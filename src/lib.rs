@@ -55,6 +55,7 @@ pub mod proto;
 pub mod service;
 pub mod sink;
 pub mod smil;
+pub mod upload;
 
 pub use document_fold::DocumentFold;
 pub use limits::Limits;

@@ -47,10 +47,11 @@ use tower_layer::{Identity, Stack};
 
 use crate::deadline::{CallDeadline, note_arrival};
 use crate::extract::{self, Outcome, Sink};
-use crate::limits::Limits;
+use crate::limits::{Effective, Limits};
 use crate::metrics::Metrics;
 use crate::outbox::{Outbox, outbox};
 use crate::proto::v1 as pb;
+use crate::upload::Upload;
 
 /// The server every call goes through, with `window` as the HTTP/2 window of a
 /// stream and of a connection.
@@ -269,10 +270,10 @@ impl pb::epub_parse_service_server::EpubParseService for EpubGrpc {
         // The upload is bounded by the process-wide budget as it is read; see
         // the module documentation for why it is read before the slot is
         // taken rather than after.
-        let (bytes, upload) = deadline
+        let (upload, share) = deadline
             .bound(
                 "before the upload was complete",
-                self.receive(&mut inbound, &clock, effective.max_document_bytes),
+                self.receive(&mut inbound, &clock, &effective),
             )
             .await?;
 
@@ -303,7 +304,7 @@ impl pb::epub_parse_service_server::EpubParseService for EpubGrpc {
 
         let handle = tokio::task::spawn_blocking(move || {
             let sink = Sink::new(tx, stall, fold).with_deadline(deadline.at());
-            extract::run(&bytes, &effective, &metrics, &sink)
+            extract::run(&upload, &effective, &metrics, &sink)
         });
 
         let metrics = Arc::clone(&self.metrics);
@@ -339,7 +340,7 @@ impl pb::epub_parse_service_server::EpubParseService for EpubGrpc {
             drop(permit);
             // The parse thread has returned and dropped the upload with it,
             // so its share of the budget is free again.
-            drop(upload);
+            drop(share);
             // Freed first: a stalled client may never make room for the
             // status, and the slot and the budget must not wait on it.
             cutter.see_out(supervisor, status, deadline.at()).await;
@@ -402,10 +403,11 @@ impl EpubGrpc {
         &self,
         inbound: &mut Streaming<pb::ParseEpubRequest>,
         clock: &UploadClock,
-        max_document_bytes: u64,
-    ) -> Result<(Vec<u8>, Option<OwnedSemaphorePermit>), Status> {
+        effective: &Effective,
+    ) -> Result<(Upload, Option<OwnedSemaphorePermit>), Status> {
+        let max_document_bytes = effective.max_document_bytes;
         let cap = usize::try_from(max_document_bytes).unwrap_or(usize::MAX);
-        let mut bytes: Vec<u8> = Vec::new();
+        let mut upload = Upload::new(effective.emit_document);
         let mut held: Option<OwnedSemaphorePermit> = None;
         while let Some(request) = clock.next_frame(inbound).await? {
             let chunk = match request.frame {
@@ -427,35 +429,35 @@ impl EpubGrpc {
                     self.limits.max_chunk_bytes
                 )));
             }
-            if bytes.len() as u64 + chunk.len() as u64 > max_document_bytes {
-                self.metrics.uploaded(bytes.len() as u64);
+            if upload.bytes().len() as u64 + chunk.len() as u64 > max_document_bytes {
+                self.metrics.uploaded(upload.bytes().len() as u64);
                 return Err(Status::resource_exhausted(format!(
                     "the upload passed its {max_document_bytes} byte limit; raise \
                      max_document_mib if the book is genuinely this large"
                 )));
             }
-            let needed = bytes.len() + chunk.len();
-            if needed > bytes.capacity() {
+            let needed = upload.bytes().len() + chunk.len();
+            if needed > upload.capacity() {
                 // Geometric growth, as `Vec` would do it, stopped at the cap.
                 // Near the budget the doubling is given up before the upload
                 // is: growing to exactly what is needed may still fit.
-                let doubled = bytes.capacity().saturating_mul(2).max(needed).min(cap);
+                let doubled = upload.capacity().saturating_mul(2).max(needed).min(cap);
                 let target = if self.reserve_upload(&mut held, doubled).is_ok() {
                     doubled
                 } else {
                     self.reserve_upload(&mut held, needed)?;
                     needed
                 };
-                bytes.reserve_exact(target - bytes.len());
+                upload.grow_to(target);
             }
-            bytes.extend_from_slice(&chunk);
+            upload.push(&chunk);
         }
-        self.metrics.uploaded(bytes.len() as u64);
+        self.metrics.uploaded(upload.bytes().len() as u64);
         // tonic reports a request its client cancelled as one that ended. The
         // transport knows better, and drops this future at its next pause, so
         // there has to be one before half a book is taken for a whole one.
         tokio::task::yield_now().await;
-        Ok((bytes, held))
+        Ok((upload, held))
     }
 
     /// Grow this call's share of the upload budget to cover `capacity`

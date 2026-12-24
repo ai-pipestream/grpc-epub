@@ -61,6 +61,7 @@ use crate::opf::{self, ManifestItem, Package};
 use crate::proto::v1 as pb;
 use crate::sink::Abort;
 pub use crate::sink::{Outcome, Sink};
+use crate::upload::Upload;
 use crate::{nav, smil};
 
 /// Archive path of the container document, fixed by the EPUB specification.
@@ -97,14 +98,14 @@ const MAX_WARNINGS: usize = 64;
 /// every warning rides in the one trailer message.
 const MAX_QUOTED_CHARS: usize = 120;
 
-/// Unpack `bytes` and stream the book into `sink`.
+/// Unpack `upload` and stream the book into `sink`.
 ///
 /// Synchronous on purpose: inflating is CPU-bound, so the caller runs this on
 /// [`tokio::task::spawn_blocking`] and [`Sink`] bridges back to the async
 /// channel. Everything stays in memory; nothing is written anywhere.
 #[must_use]
-pub fn run(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> Outcome {
-    let parsed = parse(bytes, limits, metrics, sink).map_err(|abort| match abort {
+pub fn run(upload: &Upload, limits: &Effective, metrics: &Metrics, sink: &Sink) -> Outcome {
+    let parsed = parse(upload, limits, metrics, sink).map_err(|abort| match abort {
         // What is wrong with the book is no answer to a call that is over.
         Abort::Failed(status) => sink.check().err().unwrap_or(Abort::Failed(status)),
         abort => abort,
@@ -412,12 +413,10 @@ fn obfuscated_entries(
 
 /// The whole parse, with every failure as a `?`.
 #[allow(clippy::too_many_lines)] // A pipeline; splitting it would hide the order.
-fn parse(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> Result<(), Abort> {
-    // The whole archive is already in memory, so the integrity key costs one
-    // pass over bytes that have been paid for.
-    sink.set_source_hash(crate::document_fold::source_hash(bytes));
+fn parse(upload: &Upload, limits: &Effective, metrics: &Metrics, sink: &Sink) -> Result<(), Abort> {
+    sink.set_source_hash(upload.source_hash());
 
-    let mut archive = archive::open(bytes, limits)?;
+    let mut archive = archive::open(upload, limits)?;
     let archive::Scan { entries, unusable } = archive::scan(&mut archive)?;
     let index: HashMap<String, usize> = entries
         .iter()
