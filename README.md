@@ -195,7 +195,7 @@ Events already delivered stay valid.
 | `RESOURCE_EXHAUSTED` | upload, entry count, total inflated size or an entry's compression ratio over its cap, or the server already holding as much upload as its process-wide budget allows |
 | `INVALID_ARGUMENT` | not a ZIP, truncated, or an EPUB whose `container.xml`, OPF or spine is missing or unusable, a spine href that escapes the archive included; also a `grpc-timeout` header that is not a gRPC timeout |
 | `UNIMPLEMENTED` | a ZIP that is not an EPUB, or one this build cannot open: DRM, entry encryption, or a compression method outside store and deflate |
-| `DEADLINE_EXCEEDED` | no request frame arrived within the idle timeout, the whole upload was not in within the upload timeout, or the client took no response event for 30 s while the book was being sent (the events it did receive are not the whole book); also when the deadline the caller set on the call (`grpc-timeout`) passes during the upload, the wait for a parse slot or the parse |
+| `DEADLINE_EXCEEDED` | no request frame arrived within the idle timeout, the whole upload was not in within the upload timeout, or the client took no response event for 30 s while the book was being sent (the events it did receive are not the whole book); also when the deadline the caller set on the call (`grpc-timeout`) passes during the upload, the wait for a parse slot or the parse, or before the client has read the whole book |
 | `INTERNAL` | a bug here; the parser panicked |
 
 `grpc.health.v1.Health` is registered and reports
@@ -255,7 +255,8 @@ grpc-epub metrics parses_started=3 parses_succeeded=3 parses_failed=0 \
 
 `parses_started` counts calls whose upload was complete and whose parse began.
 Of those, `parses_failed` ended with an error status, and in `parses_abandoned`
-the client hung up before the book was sent. A call that ends before its parse,
+the client hung up before the book was sent. A book that was parsed to its end
+counts as succeeded, also when its client did not read it in time. A call that ends before its parse,
 during the upload or while it waits for a slot, is in none of the three.
 
 A parse looks whether its client is still there, and whether the deadline of

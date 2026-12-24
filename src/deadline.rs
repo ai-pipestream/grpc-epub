@@ -107,11 +107,15 @@ impl CallDeadline {
         let Some(at) = self.at else {
             return work.await;
         };
-        tokio::time::timeout_at(at.checked_sub(self.early).unwrap_or(at), work)
-            .await
-            .map_err(|_| {
-                Status::deadline_exceeded(format!("the call's deadline passed {during}"))
-            })?
+        let limit = at.checked_sub(self.early).unwrap_or(at);
+        // The clock is asked again: `work` that is ready at once, with an error
+        // of its own perhaps, is polled before the timer.
+        match tokio::time::timeout_at(limit, work).await {
+            Ok(done) if Instant::now() < limit => done,
+            _ => Err(Status::deadline_exceeded(format!(
+                "the call's deadline passed {during}"
+            ))),
+        }
     }
 }
 
@@ -153,6 +157,22 @@ mod tests {
             ("99999999H", Duration::from_secs(99_999_999 * 3600)),
         ] {
             assert_eq!(parse_timeout(value), Some(expected), "{value}");
+        }
+    }
+
+    /// An answer that is there at once is still an answer after the deadline.
+    #[tokio::test]
+    async fn a_passed_deadline_comes_before_an_answer_that_is_ready() {
+        let late = CallDeadline {
+            at: Some(Instant::now()),
+            early: Duration::ZERO,
+        };
+        for work in [Ok(()), Err(Status::invalid_argument("no options"))] {
+            let status = late
+                .bound("in the test", std::future::ready(work))
+                .await
+                .expect_err("too late");
+            assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{status:?}");
         }
     }
 
