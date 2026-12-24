@@ -166,6 +166,9 @@ impl Preread {
         metrics: &Metrics,
         sink: &Sink,
     ) -> Result<Vec<u8>, Abort> {
+        // A kept overlay is parsed again for every chapter that names it, and
+        // one without cues sends nothing in between.
+        sink.check()?;
         match self.entries.remove(&entry) {
             Some(bytes) => Ok(bytes),
             None => read_at(archive, &entries[entry], limits, budget, metrics, sink),

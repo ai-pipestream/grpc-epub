@@ -106,9 +106,9 @@ impl Sink {
 
     /// Whether anyone is still waiting for what the parse is doing.
     ///
-    /// Called between chunks while an entry inflates: one entry can be the
-    /// whole decompression budget, and sending an event is otherwise the
-    /// only time the parse looks at its client.
+    /// Called between chunks while an entry inflates, because one entry can be
+    /// the whole decompression budget, before an entry is parsed, and before
+    /// every event.
     ///
     /// # Errors
     ///
@@ -158,6 +158,8 @@ impl Sink {
     /// full, for the stall window or until the call's deadline, whichever
     /// ends first.
     fn send(&self, event: pb::parse_epub_response::Event) -> Result<(), Abort> {
+        // A channel with room says nothing about the deadline.
+        self.check()?;
         let message = Ok(pb::ParseEpubResponse { event: Some(event) });
         let message = match self.tx.try_send(message) {
             Ok(()) => return Ok(()),
@@ -193,4 +195,21 @@ fn deadline_passed() -> Abort {
         "the call's deadline passed while the book was being read, so the parse stopped and the \
          events already delivered are not the whole book",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_event_that_finds_room_is_not_sent_after_the_deadline() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let sink = Sink::new(tx, Duration::from_secs(30), None).with_deadline(Some(Instant::now()));
+        let sent = sink.emit(pb::parse_epub_response::Event::Status(
+            pb::ParseStatus::default(),
+        ));
+        assert!(matches!(sent, Err(Abort::Failed(_))));
+        drop(sink);
+        assert!(rx.blocking_recv().is_none());
+    }
 }

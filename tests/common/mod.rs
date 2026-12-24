@@ -714,6 +714,16 @@ pub async fn start_with_window(window: u32) -> Harness {
     start_inner(Limits::default(), Some(window)).await
 }
 
+/// The same, with one parse at a time, so a slot that is not given back
+/// stops the next call.
+pub async fn start_with_window_and_one_slot(window: u32) -> Harness {
+    let limits = Limits {
+        max_concurrent_parses: 1,
+        ..Limits::default()
+    };
+    start_inner(limits, Some(window)).await
+}
+
 /// Start a server running an already configured service, for the settings
 /// that are not limits (the idle timeout, say).
 pub async fn start_service(service: EpubGrpc) -> Harness {

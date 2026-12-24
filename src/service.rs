@@ -297,10 +297,9 @@ impl pb::epub_parse_service_server::EpubParseService for EpubGrpc {
             // so its share of the budget is free again.
             drop(upload);
             // Freed first: a stalled client may never make room for the
-            // status, and the slot and the budget must not wait on it. Only
-            // this small task does, and only for one more stall window.
+            // status, and the slot and the budget must not wait on it.
             if let Some(status) = status {
-                let _ = supervisor.send_timeout(Err(status), CONSUMER_STALL).await;
+                end_with(&supervisor, status).await;
             }
         });
 
@@ -410,6 +409,10 @@ impl EpubGrpc {
             bytes.extend_from_slice(&chunk);
         }
         self.metrics.uploaded(bytes.len() as u64);
+        // tonic reports a request its client cancelled as one that ended. The
+        // transport knows better, and drops this future at its next pause, so
+        // there has to be one before half a book is taken for a whole one.
+        tokio::task::yield_now().await;
         Ok((bytes, held))
     }
 
@@ -516,6 +519,15 @@ fn after(wait: Duration) -> tokio::time::Instant {
     now.checked_add(wait).unwrap_or(now + FOREVER)
 }
 
+/// End a response stream with `status`, once its client has made room for it.
+///
+/// This waits for as long as the stream is open and holds nothing but the
+/// status. Giving up earlier would end a cut-off book like a whole one.
+async fn end_with(tx: &mpsc::Sender<Result<pb::ParseEpubResponse, Status>>, status: Status) {
+    // The only failure is a client that has gone, which needs no status.
+    let _ = tx.send(Err(status)).await;
+}
+
 /// Render a `JoinError` into something worth putting on the wire.
 fn panic_detail(join: tokio::task::JoinError) -> String {
     if !join.is_panic() {
@@ -528,4 +540,29 @@ fn panic_detail(join: tokio::task::JoinError) -> String {
         .or_else(|| payload.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "unknown panic".to_owned());
     format!("the parser panicked, which is a bug in grpc-epub: {detail}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_reads_late_still_gets_the_status() {
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(Ok(pb::ParseEpubResponse::default()))
+            .await
+            .expect("room for one event");
+        let ending = tokio::spawn(async move {
+            end_with(&tx, Status::deadline_exceeded("cut short")).await;
+        });
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert!(rx.recv().await.expect("the event").is_ok());
+        let last = rx.recv().await.expect("not a clean end");
+        assert_eq!(
+            last.expect_err("the status").code(),
+            tonic::Code::DeadlineExceeded
+        );
+        ending.await.expect("no panic");
+        assert!(rx.recv().await.is_none());
+    }
 }

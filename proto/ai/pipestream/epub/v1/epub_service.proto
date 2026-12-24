@@ -61,7 +61,8 @@ service EpubParseService {
   //                       container.xml, OPF or spine is missing or unusable,
   //                       path traversal in a spine href included (an
   //                       unusable entry name or resource href only leaves
-  //                       that file out, with a warning)
+  //                       that file out, with a warning); also a
+  //                       grpc-timeout header that is not a gRPC timeout
   //   UNIMPLEMENTED       a ZIP that is not an EPUB, or an EPUB the server
   //                       cannot open: DRM (an encryption.xml declaring
   //                       anything but font obfuscation), entry encryption,
@@ -69,9 +70,10 @@ service EpubParseService {
   //   DEADLINE_EXCEEDED   the deadline the caller set on the call passed
   //                       during the upload, the wait for a parse slot or
   //                       the parse, no request frame arrived within the
-  //                       server's idle timeout, or the client took no response event
-  //                       for 30 s while the book was being sent, so the
-  //                       events it did receive are not the whole book
+  //                       server's idle timeout, or the client took no
+  //                       response event for 30 s while the book was being
+  //                       sent, so the events it did receive are not the
+  //                       whole book
   //   INTERNAL            a bug here; the parser panicked
   //
   // Events already delivered before a failure remain valid. They describe

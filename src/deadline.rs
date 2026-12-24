@@ -22,8 +22,9 @@ const TIMEOUT_HEADER: &str = "grpc-timeout";
 /// timeout small enough to multiply and add without overflow.
 const MAX_DIGITS: usize = 8;
 
-/// How much before the deadline a call that has not opened its response is
-/// answered, so that this server's status is the one sent and not tonic's.
+/// The most by which a call that has not opened its response is answered before
+/// its deadline, so that this server's status is the one sent and not tonic's.
+/// It is never more than a tenth of the time the caller gave.
 const ANSWER_EARLY: Duration = Duration::from_millis(5);
 
 /// When a call's caller stops waiting for it, if it said.
@@ -31,6 +32,8 @@ const ANSWER_EARLY: Duration = Duration::from_millis(5);
 pub struct CallDeadline {
     /// The instant, absent when the caller set no deadline.
     at: Option<Instant>,
+    /// How long before that a call without a response is answered.
+    early: Duration,
 }
 
 impl CallDeadline {
@@ -42,7 +45,10 @@ impl CallDeadline {
     /// the caller asked for a bound, and running without one is not it.
     pub fn from_metadata(metadata: &MetadataMap) -> Result<Self, Status> {
         let Some(value) = metadata.get(TIMEOUT_HEADER) else {
-            return Ok(Self { at: None });
+            return Ok(Self {
+                at: None,
+                early: Duration::ZERO,
+            });
         };
         let timeout = value.to_str().ok().and_then(parse_timeout).ok_or_else(|| {
             Status::invalid_argument(format!(
@@ -52,6 +58,7 @@ impl CallDeadline {
         })?;
         Ok(Self {
             at: Some(Instant::now() + timeout),
+            early: ANSWER_EARLY.min(timeout / 10),
         })
     }
 
@@ -75,7 +82,7 @@ impl CallDeadline {
         let Some(at) = self.at else {
             return work.await;
         };
-        tokio::time::timeout_at(at.checked_sub(ANSWER_EARLY).unwrap_or(at), work)
+        tokio::time::timeout_at(at.checked_sub(self.early).unwrap_or(at), work)
             .await
             .map_err(|_| {
                 Status::deadline_exceeded(format!("the call's deadline passed {during}"))
@@ -149,5 +156,35 @@ mod tests {
         metadata.insert(TIMEOUT_HEADER, "99999999H".parse().expect("a header value"));
         let deadline = CallDeadline::from_metadata(&metadata).expect("a timeout");
         assert!(deadline.at().expect("a deadline") > Instant::now());
+    }
+
+    /// How long a call with this timeout lets work run that never ends, and
+    /// the status it ends with.
+    async fn time_allowed(timeout: &str) -> (Duration, Status) {
+        let mut metadata = MetadataMap::new();
+        metadata.insert(TIMEOUT_HEADER, timeout.parse().expect("a header value"));
+        let start = Instant::now();
+        let deadline = CallDeadline::from_metadata(&metadata).expect("a timeout");
+        let status = deadline
+            .bound("in a test", std::future::pending::<Result<(), Status>>())
+            .await
+            .expect_err("the work never ends");
+        (start.elapsed(), status)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_is_answered_just_before_its_deadline() {
+        // Before it, or tonic's own timer answers first; and only just, or a
+        // short deadline leaves no time to answer in.
+        for (timeout, least, below) in [("1S", 990, 1000), ("20m", 17, 20), ("4m", 3, 5)] {
+            let (allowed, status) = time_allowed(timeout).await;
+            assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+            assert!(status.message().contains("in a test"), "{status:?}");
+            let (least, below) = (Duration::from_millis(least), Duration::from_millis(below));
+            assert!(
+                least <= allowed && allowed < below,
+                "{timeout}: {allowed:?}"
+            );
+        }
     }
 }

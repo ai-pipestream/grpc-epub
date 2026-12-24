@@ -22,9 +22,11 @@ pub struct Metrics {
     parses_started: AtomicU64,
     /// `ParseEpub` calls that ended with a `status` event.
     parses_succeeded: AtomicU64,
-    /// `ParseEpub` calls that ended with a gRPC error status.
+    /// `ParseEpub` calls that started a parse and ended with a gRPC error
+    /// status.
     parses_failed: AtomicU64,
-    /// `ParseEpub` calls whose client hung up before the book was sent.
+    /// `ParseEpub` calls that started a parse and whose client hung up before
+    /// the book was sent.
     parses_abandoned: AtomicU64,
     /// `chapter` events emitted.
     chapters_emitted: AtomicU64,

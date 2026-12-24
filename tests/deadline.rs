@@ -147,10 +147,182 @@ fn an_entry_stops_inflating_once_the_deadline_has_passed() {
     assert!(read <= ONE_READ, "{read} bytes were read past the deadline");
 }
 
-/// A client that hangs up is counted as gone, not as a parse that failed.
+/// The receiving end of a parse.
+type Events = mpsc::Receiver<Result<pb::ParseEpubResponse, tonic::Status>>;
+
+/// [`book_with_a_large_first_entry`], compressed to next to nothing, so that
+/// inflating the entry is all a parse does before it finds no book.
+fn small_book_with_a_large_first_entry() -> (Vec<u8>, Effective) {
+    let book = common::Builder::new()
+        .add("mimetype", vec![b' '; LARGE])
+        .build();
+    let limits = Effective {
+        max_compression_ratio: u32::MAX,
+        ..Effective::default()
+    };
+    (book, limits)
+}
+
+/// Runs parses of a large entry until one ended while the entry was
+/// inflating, and says how that one ended.
+///
+/// When a parse is interrupted relative to its entry is up to the scheduler,
+/// hence the attempts; `deadline` gets which part of them this one is, from 0
+/// to 1. A parse that only looks before or after an entry never ends inside
+/// one.
+fn interrupted_while_inflating(
+    deadline: impl Fn(f64) -> Option<Duration>,
+    client: impl Fn(&Metrics, Events) -> Option<Events>,
+) -> Outcome {
+    let (book, limits) = small_book_with_a_large_first_entry();
+    for attempt in 0..60 {
+        let metrics = Metrics::new();
+        let (tx, rx) = mpsc::channel(1);
+        let sink = Sink::new(tx, PATIENCE, None)
+            .with_deadline(deadline(f64::from(attempt) / 60.0).map(|left| Instant::now() + left));
+        let outcome = std::thread::scope(|scope| {
+            let (book, limits, metrics) = (&book, &limits, &metrics);
+            let parse = scope.spawn(move || extract::run(book, limits, metrics, &sink));
+            let _still_there = client(metrics, rx);
+            parse.join().expect("no panic")
+        });
+        let read = metrics.snapshot().bytes_inflated;
+        if ONE_READ < read && read < LARGE as u64 {
+            return outcome;
+        }
+    }
+    panic!("no parse ever stopped inside an entry");
+}
+
+/// A client that leaves while an entry is being read stops the parse there.
+#[test]
+fn an_entry_stops_inflating_when_the_client_leaves() {
+    let outcome = interrupted_while_inflating(
+        |_| None,
+        |metrics, _rx| {
+            while metrics.snapshot().bytes_inflated == 0 {
+                std::hint::spin_loop();
+            }
+            None
+        },
+    );
+    assert!(matches!(outcome, Outcome::Abandoned), "{outcome:?}");
+}
+
+/// So does a deadline that passes there.
+#[test]
+fn an_entry_stops_inflating_when_the_deadline_passes() {
+    let (book, limits) = small_book_with_a_large_first_entry();
+    let (tx, _rx) = mpsc::channel(1);
+    let start = Instant::now();
+    let _ = extract::run(
+        &book,
+        &limits,
+        &Metrics::new(),
+        &Sink::new(tx, PATIENCE, None),
+    );
+    let whole = start.elapsed();
+    let outcome = interrupted_while_inflating(|part| Some(whole.mul_f64(part)), |_, rx| Some(rx));
+    let Outcome::Failed(status) = outcome else {
+        panic!("a passed deadline fails the call, got {outcome:?}");
+    };
+    assert_eq!(status.code(), Code::DeadlineExceeded, "{status:?}");
+}
+
+/// An overlay that many chapters share is parsed again for each of them. One
+/// without cues sends no event, so nothing else ends that work.
+#[test]
+fn a_shared_overlay_stops_being_parsed_at_the_deadline() {
+    const CHAPTERS: usize = 3000;
+    let manifest: String = (0..CHAPTERS)
+        .map(|at| {
+            format!(
+                "<item id=\"c{at}\" href=\"c{at}.xhtml\" \
+                 media-type=\"application/xhtml+xml\" media-overlay=\"ov\"/>"
+            )
+        })
+        .chain([
+            "<item id=\"ov\" href=\"ov.smil\" media-type=\"application/smil+xml\"/>".to_owned(),
+        ])
+        .collect();
+    let spine: String = (0..CHAPTERS)
+        .map(|at| format!("<itemref idref=\"c{at}\"/>"))
+        .collect();
+    let overlay = format!(
+        "<smil xmlns=\"http://www.w3.org/ns/SMIL\" version=\"3.0\"><body>{}</body></smil>",
+        "<seq/>".repeat(LARGE / 32 / 6)
+    );
+    let mut book = common::shell()
+        .add(common::OPF_PATH, common::package(&manifest, &spine))
+        .add_stored("OEBPS/ov.smil", overlay);
+    for at in 0..CHAPTERS {
+        book = book.add(
+            &format!("OEBPS/c{at}.xhtml"),
+            common::chapter_xhtml("One", "Text"),
+        );
+    }
+    let book = book.build();
+
+    let metrics = Metrics::new();
+    // Room for every event, so none of them has to wait.
+    let (tx, _rx) = mpsc::channel(2 * CHAPTERS);
+    let limits = Effective {
+        parse_media_overlays: true,
+        ..Effective::default()
+    };
+    let start = Instant::now();
+    let sink = Sink::new(tx, PATIENCE, None).with_deadline(Some(start + Duration::from_secs(1)));
+    let outcome = extract::run(&book, &limits, &metrics, &sink);
+    let took = start.elapsed();
+    let Outcome::Failed(status) = outcome else {
+        panic!("the deadline passed, got {outcome:?}");
+    };
+    assert_eq!(status.code(), Code::DeadlineExceeded, "{status:?}");
+    assert!(took < Duration::from_secs(6), "it went on for {took:?}");
+}
+
+/// A client that cancels its upload has not sent a book: what arrived is not
+/// parsed, and not counted as a parse that failed.
+#[tokio::test]
+async fn a_cancelled_upload_is_not_parsed() {
+    let harness = common::start_with(Limits::default()).await;
+    let mut client = untimed_client(&harness).await;
+    let (tx, rx) = mpsc::channel(2);
+    for frame in [
+        pb::parse_epub_request::Frame::Options(pb::ParseOptions::default()),
+        pb::parse_epub_request::Frame::Chunk(vec![b'P'; 1024]),
+    ] {
+        tx.send(pb::ParseEpubRequest { frame: Some(frame) })
+            .await
+            .expect("room");
+    }
+    let requests = tokio_stream::wrappers::ReceiverStream::new(rx);
+    let call = tokio::time::timeout(Duration::from_millis(500), client.parse_epub(requests)).await;
+    assert!(call.is_err(), "the upload is not over");
+    drop(tx);
+
+    // On the same connection, so the server has seen the cancellation.
+    let mut stream = client
+        .parse_epub(upload(common::minimal()))
+        .await
+        .expect("open the call")
+        .into_inner();
+    while stream.message().await.expect("no error").is_some() {}
+    let end = wait_for(&harness.metrics, "the whole book", |now| {
+        now.parses_succeeded == 1
+    })
+    .await;
+    assert_eq!(
+        (end.parses_started, end.parses_failed, end.parses_abandoned),
+        (1, 0, 0)
+    );
+}
+
+/// A client that hangs up is counted as gone, not as a parse that failed, and
+/// its slot is free again.
 #[tokio::test]
 async fn a_client_that_hangs_up_is_counted_as_abandoned() {
-    let harness = common::start_with_window(WINDOW).await;
+    let harness = common::start_with_window_and_one_slot(WINDOW).await;
     let mut client = harness.client.clone();
     let mut stream = client
         .parse_epub(upload(common::long_book(40, 256 * 1024)))
@@ -172,13 +344,22 @@ async fn a_client_that_hangs_up_is_counted_as_abandoned() {
         ),
         (1, 0, 0)
     );
+    the_slot_is_free(&harness).await;
+}
+
+/// The next call gets through a server that has one parse slot.
+async fn the_slot_is_free(harness: &common::Harness) {
+    let book = common::minimal();
+    tokio::time::timeout(PATIENCE, harness.parse_ok(&book))
+        .await
+        .expect("the slot was not given back");
 }
 
 /// The caller's deadline ends a parse that is waiting for its client, long
 /// before the 30 s a silent client is otherwise given.
 #[tokio::test]
 async fn the_callers_deadline_ends_a_parse_in_progress() {
-    let harness = common::start_with_window(WINDOW).await;
+    let harness = common::start_with_window_and_one_slot(WINDOW).await;
     let mut request = Request::new(upload(common::long_book(40, 256 * 1024)));
     request.set_timeout(Duration::from_secs(4));
     let mut client = harness.client.clone();
@@ -204,6 +385,7 @@ async fn the_callers_deadline_ends_a_parse_in_progress() {
     };
     assert_eq!(status.code(), Code::DeadlineExceeded, "{status:?}");
     assert!(status.message().contains("deadline"), "{status:?}");
+    the_slot_is_free(&harness).await;
 }
 
 /// A call whose deadline passes while it waits its turn is told so, and gives
@@ -246,6 +428,21 @@ async fn the_callers_deadline_ends_the_wait_for_a_slot() {
     }
     assert_eq!(harness.metrics.snapshot().parses_started, 1);
     drop(first);
+}
+
+/// A call that never says what it wants ends at the caller's deadline.
+#[tokio::test]
+async fn the_callers_deadline_ends_the_wait_for_options() {
+    let harness = common::start_with(Limits::default()).await;
+    let mut request = Request::new(tokio_stream::pending());
+    request.set_timeout(Duration::from_millis(500));
+    let status = untimed_client(&harness)
+        .await
+        .parse_epub(request)
+        .await
+        .expect_err("no options ever come");
+    assert_eq!(status.code(), Code::DeadlineExceeded, "{status:?}");
+    assert!(status.message().contains("options"), "{status:?}");
 }
 
 /// An upload that never finishes ends at the caller's deadline too.

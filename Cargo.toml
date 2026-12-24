@@ -37,6 +37,7 @@ zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 [dev-dependencies]
 # Tests author every EPUB fixture in memory with the same crate that reads
 # them; nothing binary is committed.
+tokio = { version = "1.54.1", features = ["test-util"] }
 tokio-stream = { version = "0.1.19", features = ["net"] }
 # tonic's own client ends a call at its deadline by itself, so the tests of
 # what the server answers at a deadline speak HTTP/2 through hyper instead.
