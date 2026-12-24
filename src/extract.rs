@@ -49,20 +49,18 @@
 //! same file send its bytes once, under the first of them, and a manifest
 //! item naming a file the spine already sends as a chapter sends nothing.
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
 
-use tokio::sync::mpsc;
 use tonic::Status;
 
 use crate::archive::{self, Budget, EntryInfo, MemoryArchive};
-use crate::document_fold::DocumentFold;
 use crate::href::{self, Target};
 use crate::limits::Effective;
 use crate::metrics::Metrics;
 use crate::opf::{self, ManifestItem, Package};
 use crate::proto::v1 as pb;
+use crate::sink::Abort;
+pub use crate::sink::{Outcome, Sink};
 use crate::{nav, smil};
 
 /// Archive path of the container document, fixed by the EPUB specification.
@@ -99,133 +97,6 @@ const MAX_WARNINGS: usize = 64;
 /// every warning rides in the one trailer message.
 const MAX_QUOTED_CHARS: usize = 120;
 
-/// How the call ended.
-#[derive(Debug)]
-pub enum Outcome {
-    /// A `status` trailer was delivered. The stream ends cleanly.
-    Complete,
-    /// The client hung up. Nothing further can be said to it.
-    Abandoned,
-    /// The client is still there but took nothing for the whole stall
-    /// window, so the book was cut short. The call must end with this
-    /// DEADLINE_EXCEEDED status: a reader that is slow rather than gone
-    /// drains what was buffered and must not then see a clean end.
-    Stalled(Box<Status>),
-    /// The call must end with this gRPC status.
-    Failed(Box<Status>),
-}
-
-/// Internal control flow: the client is gone, has stalled, or the call has
-/// failed.
-enum Abort {
-    /// The client hung up.
-    Gone,
-    /// The client took nothing for the whole stall window.
-    Stalled,
-    /// The call must end with this status.
-    Failed(Box<Status>),
-}
-
-impl From<Status> for Abort {
-    fn from(status: Status) -> Self {
-        Self::Failed(Box::new(status))
-    }
-}
-
-/// The outbound half of a response stream, usable from a blocking thread.
-///
-/// Backpressure lives here. The fast path is a non-blocking `try_send`; only a
-/// consumer that is genuinely behind reaches the waiting path, and that wait
-/// is bounded, because a client that has stopped reading altogether would
-/// otherwise pin a blocking-pool thread forever.
-///
-/// The optional Document fold also lives here, because this is the one place
-/// every outbound event passes through: an event that never reaches the client
-/// must not reach the projection either, and putting the fold anywhere else
-/// would mean remembering to feed it at each `emit` call site.
-pub struct Sink {
-    /// The channel feeding the tonic response stream.
-    tx: mpsc::Sender<Result<pb::ParseEpubResponse, Status>>,
-    /// How long to wait on a full channel before giving the call up.
-    stall: Duration,
-    /// The Document projection, present only when the caller asked for one.
-    ///
-    /// `RefCell` rather than a lock: a parse runs on exactly one blocking
-    /// thread, and the whole emission path holds `&Sink`, so this is interior
-    /// mutability without contention rather than shared state.
-    fold: Option<RefCell<DocumentFold>>,
-}
-
-impl Sink {
-    /// Wrap a response channel, with a Document fold when one was asked for.
-    #[must_use]
-    pub fn new(
-        tx: mpsc::Sender<Result<pb::ParseEpubResponse, Status>>,
-        stall: Duration,
-        fold: Option<DocumentFold>,
-    ) -> Self {
-        Self {
-            tx,
-            stall,
-            fold: fold.map(RefCell::new),
-        }
-    }
-
-    /// Tell the projection what the archive's bytes hash to.
-    ///
-    /// The hash is a fact about the upload rather than about any event, so it
-    /// reaches the fold here rather than riding on one. Called before the
-    /// first event; with no fold it does nothing.
-    pub fn set_source_hash(&self, hash: u64) {
-        if let Some(fold) = self.fold.as_ref() {
-            fold.borrow_mut().set_source_hash(hash);
-        }
-    }
-
-    /// Send one event, folding it into the Document projection on the way.
-    ///
-    /// The trailer is the trigger: when `status` is emitted the fold has seen
-    /// everything, so the `document` event goes out first and `status` stays
-    /// last. With no fold this is exactly [`Sink::send`] and costs nothing.
-    fn emit(&self, event: pb::parse_epub_response::Event) -> Result<(), Abort> {
-        if let Some(fold) = self.fold.as_ref() {
-            let document = {
-                let mut fold = fold.borrow_mut();
-                fold.consume(&event);
-                matches!(event, pb::parse_epub_response::Event::Status(_)).then(|| fold.take())
-            };
-            if let Some(document) = document {
-                self.send(pb::parse_epub_response::Event::Document(document))?;
-            }
-        }
-        self.send(event)
-    }
-
-    /// Put one event on the wire, waiting for the client if the channel is
-    /// full.
-    fn send(&self, event: pb::parse_epub_response::Event) -> Result<(), Abort> {
-        let message = Ok(pb::ParseEpubResponse { event: Some(event) });
-        let message = match self.tx.try_send(message) {
-            Ok(()) => return Ok(()),
-            Err(mpsc::error::TrySendError::Closed(_)) => return Err(Abort::Gone),
-            Err(mpsc::error::TrySendError::Full(message)) => message,
-        };
-        // Inside `spawn_blocking` there is always a runtime handle; be
-        // defensive anyway, because blocking without one panics.
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return Err(Abort::Gone);
-        };
-        match runtime.block_on(self.tx.send_timeout(message, self.stall)) {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::SendTimeoutError::Closed(_)) => Err(Abort::Gone),
-            // A client that has read nothing for the whole stall window may
-            // be slow rather than gone. The thread is freed either way, and
-            // the stall is reported so the call does not end as a success.
-            Err(mpsc::error::SendTimeoutError::Timeout(_)) => Err(Abort::Stalled),
-        }
-    }
-}
-
 /// Unpack `bytes` and stream the book into `sink`.
 ///
 /// Synchronous on purpose: inflating is CPU-bound, so the caller runs this on
@@ -239,7 +110,7 @@ pub fn run(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> 
         Err(Abort::Stalled) => Outcome::Stalled(Box::new(Status::deadline_exceeded(format!(
             "the client took no event for {} ms while the book was being sent, so the parse \
              stopped and the events already delivered are not the whole book",
-            sink.stall.as_millis()
+            sink.stall().as_millis()
         )))),
         Err(Abort::Failed(status)) => Outcome::Failed(status),
     }
@@ -284,6 +155,7 @@ impl Preread {
     ///
     /// Either way the caller owns them, and hands them back with
     /// [`keep`](Self::keep) only if they will be needed again.
+    #[allow(clippy::too_many_arguments)] // Each argument is a distinct concern.
     fn read(
         &mut self,
         archive: &mut MemoryArchive<'_>,
@@ -292,10 +164,11 @@ impl Preread {
         limits: &Effective,
         budget: &mut Budget,
         metrics: &Metrics,
-    ) -> Result<Vec<u8>, Status> {
+        sink: &Sink,
+    ) -> Result<Vec<u8>, Abort> {
         match self.entries.remove(&entry) {
             Some(bytes) => Ok(bytes),
-            None => read_at(archive, &entries[entry], limits, budget, metrics),
+            None => read_at(archive, &entries[entry], limits, budget, metrics, sink),
         }
     }
 
@@ -566,6 +439,7 @@ fn parse(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> Re
                 limits,
                 &mut budget,
                 metrics,
+                sink,
             )?;
             obfuscated_entries(&descriptor, &index)?
         }
@@ -579,6 +453,8 @@ fn parse(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> Re
         MIMETYPE_PATH,
         limits,
         &mut budget,
+        metrics,
+        sink,
     )?
     .filter(|bytes| bytes.len() as u64 <= MAX_MIMETYPE_BYTES)
     .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned());
@@ -622,6 +498,7 @@ fn parse(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> Re
         limits,
         &mut budget,
         metrics,
+        sink,
     )?;
     let opf_href = opf::parse_container(&container)
         .map_err(|e| Status::invalid_argument(format!("{CONTAINER_PATH}: {e}")))?;
@@ -644,6 +521,7 @@ fn parse(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> Re
         limits,
         &mut budget,
         metrics,
+        sink,
     )?;
     let package: Package = opf::parse_package(&opf_bytes)
         .map_err(|e| Status::invalid_argument(format!("{opf_path}: {e}")))?;
@@ -951,6 +829,7 @@ fn parse(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> Re
             limits,
             &mut budget,
             metrics,
+            sink,
         )?;
         let parsed = if source.from_ncx {
             nav::parse_ncx(&bytes, &target.path)
@@ -1007,8 +886,15 @@ fn parse(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> Re
                 continue;
             };
             let path = resolved[*overlay].path.clone();
-            let bytes =
-                preread.read(&mut archive, &entries, entry, limits, &mut budget, metrics)?;
+            let bytes = preread.read(
+                &mut archive,
+                &entries,
+                entry,
+                limits,
+                &mut budget,
+                metrics,
+                sink,
+            )?;
             let parsed = smil::parse_overlay(&bytes, &path);
             if will_emit.contains(&entry) || last_use[&entry] > at {
                 preread.keep(entry, bytes);
@@ -1113,6 +999,7 @@ fn parse(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> Re
                 limits,
                 &mut budget,
                 metrics,
+                sink,
             )?,
         };
         // When the chapter is a fallback, the spine item it stands in for is
@@ -1407,7 +1294,7 @@ fn emit_resource(
 ) -> Result<(), Abort> {
     let content = match preread {
         Some(bytes) => bytes,
-        None => read_at(archive, entry, limits, budget, metrics)?,
+        None => read_at(archive, entry, limits, budget, metrics, sink)?,
     };
     sink.emit(pb::parse_epub_response::Event::Resource(pb::Resource {
         href: target.path.clone(),
@@ -1422,20 +1309,24 @@ fn emit_resource(
     Ok(())
 }
 
-/// Inflate one entry, counting what it cost.
+/// Inflate one entry, counting what it cost as it is spent, and stopping
+/// between chunks once nobody is waiting for the bytes.
 fn read_at(
     archive: &mut MemoryArchive<'_>,
     entry: &EntryInfo,
     limits: &Effective,
     budget: &mut Budget,
     metrics: &Metrics,
-) -> Result<Vec<u8>, Status> {
-    let bytes = archive::read_entry(archive, entry, limits, budget)?;
-    metrics.inflated(bytes.len() as u64);
-    Ok(bytes)
+    sink: &Sink,
+) -> Result<Vec<u8>, Abort> {
+    archive::read_entry(archive, entry, limits, budget, |inflated| {
+        metrics.inflated(inflated);
+        sink.check()
+    })
 }
 
 /// Inflate an entry by name, if the archive has it.
+#[allow(clippy::too_many_arguments)] // One call site; each argument is a distinct concern.
 fn read_named(
     archive: &mut MemoryArchive<'_>,
     entries: &[EntryInfo],
@@ -1443,11 +1334,13 @@ fn read_named(
     name: &str,
     limits: &Effective,
     budget: &mut Budget,
-) -> Result<Option<Vec<u8>>, Status> {
+    metrics: &Metrics,
+    sink: &Sink,
+) -> Result<Option<Vec<u8>>, Abort> {
     let Some(&position) = index.get(name) else {
         return Ok(None);
     };
-    archive::read_entry(archive, &entries[position], limits, budget).map(Some)
+    read_at(archive, &entries[position], limits, budget, metrics, sink).map(Some)
 }
 
 /// The wire form of an OPF metadata element's kind.

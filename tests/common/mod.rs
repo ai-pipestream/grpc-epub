@@ -686,6 +686,8 @@ pub struct Harness {
     /// The counters the server reports into, so a test can ask how far the
     /// parse has actually got rather than inferring it from timing.
     pub metrics: Arc<Metrics>,
+    /// Where the server listens.
+    pub addr: std::net::SocketAddr,
 }
 
 /// Start a server on an ephemeral localhost port with the default limits.
@@ -749,6 +751,7 @@ async fn serve(service: EpubGrpc, window: Option<u32>) -> Harness {
     Harness {
         client: EpubParseServiceClient::new(channel),
         metrics,
+        addr,
     }
 }
 

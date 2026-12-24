@@ -24,6 +24,10 @@
 //! too slowly to finish, a byte at a time just inside the idle timeout, which
 //! the idle timeout alone would let hold its share forever.
 //!
+//! A caller's own deadline bounds all of it: the upload, the wait for a slot
+//! and the parse each end with `DEADLINE_EXCEEDED` once it has passed. See
+//! [`crate::deadline`].
+//!
 //! The parse itself runs on [`tokio::task::spawn_blocking`], because inflating
 //! is CPU-bound and would otherwise occupy an async worker for the length of a
 //! book. [`crate::extract::Sink`] carries backpressure across that boundary:
@@ -37,6 +41,7 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
+use crate::deadline::CallDeadline;
 use crate::extract::{self, Outcome, Sink};
 use crate::limits::Limits;
 use crate::metrics::Metrics;
@@ -198,13 +203,17 @@ impl pb::epub_parse_service_server::EpubParseService for EpubGrpc {
         &self,
         request: Request<Streaming<pb::ParseEpubRequest>>,
     ) -> Result<Response<Self::ParseEpubStream>, Status> {
+        let deadline = CallDeadline::from_metadata(request.metadata())?;
         let mut inbound = request.into_inner();
         let clock = UploadClock::start(self.idle_timeout, self.upload_timeout);
 
         // Options first, so every way the request can be rejected outright is
         // resolved before the response stream opens. Once it is open, only the
         // parse can end it badly.
-        let options = match clock.next_frame(&mut inbound).await? {
+        let first = deadline
+            .bound("before `options` arrived", clock.next_frame(&mut inbound))
+            .await?;
+        let options = match first {
             Some(pb::ParseEpubRequest {
                 frame: Some(pb::parse_epub_request::Frame::Options(options)),
             }) => options,
@@ -224,16 +233,24 @@ impl pb::epub_parse_service_server::EpubParseService for EpubGrpc {
         // The upload is bounded by the process-wide budget as it is read; see
         // the module documentation for why it is read before the slot is
         // taken rather than after.
-        let (bytes, upload) = self
-            .receive(&mut inbound, &clock, effective.max_document_bytes)
+        let (bytes, upload) = deadline
+            .bound(
+                "before the upload was complete",
+                self.receive(&mut inbound, &clock, effective.max_document_bytes),
+            )
             .await?;
 
         // Acquired before the upload is handed to a thread, so the slots
         // count calls that are actually inflating.
-        let permit = Arc::clone(&self.parse_slots)
-            .acquire_owned()
-            .await
-            .map_err(|_| Status::unavailable("the server is shutting down"))?;
+        let slots = Arc::clone(&self.parse_slots);
+        let permit = deadline
+            .bound("while the call waited for a parse slot", async {
+                slots
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| Status::unavailable("the server is shutting down"))
+            })
+            .await?;
 
         self.metrics.parse_started();
         let metrics = Arc::clone(&self.metrics);
@@ -247,7 +264,7 @@ impl pb::epub_parse_service_server::EpubParseService for EpubGrpc {
             .then(crate::document_fold::DocumentFold::for_this_build);
 
         let handle = tokio::task::spawn_blocking(move || {
-            let sink = Sink::new(tx, CONSUMER_STALL, fold);
+            let sink = Sink::new(tx, CONSUMER_STALL, fold).with_deadline(deadline.at());
             extract::run(&bytes, &effective, &metrics, &sink)
         });
 
@@ -263,7 +280,7 @@ impl pb::epub_parse_service_server::EpubParseService for EpubGrpc {
                     None
                 }
                 Ok(Outcome::Abandoned) => {
-                    metrics.parse_failed();
+                    metrics.parse_abandoned();
                     None
                 }
                 Ok(Outcome::Stalled(status) | Outcome::Failed(status)) => {

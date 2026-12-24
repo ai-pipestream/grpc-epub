@@ -24,6 +24,8 @@ pub struct Metrics {
     parses_succeeded: AtomicU64,
     /// `ParseEpub` calls that ended with a gRPC error status.
     parses_failed: AtomicU64,
+    /// `ParseEpub` calls whose client hung up before the book was sent.
+    parses_abandoned: AtomicU64,
     /// `chapter` events emitted.
     chapters_emitted: AtomicU64,
     /// `resource` events emitted.
@@ -43,6 +45,8 @@ pub struct Snapshot {
     pub parses_succeeded: u64,
     /// See [`Metrics::parses_failed`].
     pub parses_failed: u64,
+    /// See [`Metrics::parses_abandoned`].
+    pub parses_abandoned: u64,
     /// See [`Metrics::chapters_emitted`].
     pub chapters_emitted: u64,
     /// See [`Metrics::resources_emitted`].
@@ -75,6 +79,11 @@ impl Metrics {
         self.parses_failed.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Count a call whose client hung up before the book was sent.
+    pub fn parse_abandoned(&self) {
+        self.parses_abandoned.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Count one emitted `chapter` event.
     pub fn chapter_emitted(&self) {
         self.chapters_emitted.fetch_add(1, Ordering::Relaxed);
@@ -102,6 +111,7 @@ impl Metrics {
             parses_started: self.parses_started.load(Ordering::Relaxed),
             parses_succeeded: self.parses_succeeded.load(Ordering::Relaxed),
             parses_failed: self.parses_failed.load(Ordering::Relaxed),
+            parses_abandoned: self.parses_abandoned.load(Ordering::Relaxed),
             chapters_emitted: self.chapters_emitted.load(Ordering::Relaxed),
             resources_emitted: self.resources_emitted.load(Ordering::Relaxed),
             bytes_uploaded: self.bytes_uploaded.load(Ordering::Relaxed),
@@ -116,10 +126,11 @@ impl std::fmt::Display for Snapshot {
         write!(
             f,
             "grpc-epub metrics parses_started={} parses_succeeded={} parses_failed={} \
-             chapters_emitted={} resources_emitted={} bytes_uploaded={} bytes_inflated={}",
+             parses_abandoned={} chapters_emitted={} resources_emitted={} bytes_uploaded={} bytes_inflated={}",
             self.parses_started,
             self.parses_succeeded,
             self.parses_failed,
+            self.parses_abandoned,
             self.chapters_emitted,
             self.resources_emitted,
             self.bytes_uploaded,
@@ -175,5 +186,6 @@ mod tests {
         let line = snapshot.to_string();
         assert!(line.contains("chapters_emitted=2"), "{line}");
         assert!(line.contains("parses_failed=0"), "{line}");
+        assert!(line.contains("parses_abandoned=0"), "{line}");
     }
 }
