@@ -42,6 +42,7 @@ use zip::result::ZipError;
 use zip::{CompressionMethod, ZipArchive};
 
 use crate::limits::Effective;
+use crate::upload::Upload;
 
 /// An archive over borrowed bytes. Nothing is copied to open it.
 pub type MemoryArchive<'a> = ZipArchive<Cursor<&'a [u8]>>;
@@ -50,7 +51,7 @@ pub type MemoryArchive<'a> = ZipArchive<Cursor<&'a [u8]>>;
 const READ_CHUNK: usize = 64 * 1024;
 
 /// The signature every central directory record starts with (APPNOTE 4.3.12).
-const CENTRAL_RECORD_SIGNATURE: &[u8; 4] = b"PK\x01\x02";
+pub const CENTRAL_RECORD_SIGNATURE: &[u8; 4] = b"PK\x01\x02";
 
 /// Length of a central directory record before its name (APPNOTE 4.3.12).
 const CENTRAL_RECORD_FIXED: usize = 46;
@@ -134,7 +135,8 @@ pub fn zip_status(error: &ZipError) -> Status {
 /// `INVALID_ARGUMENT` when the bytes are not a ZIP, are truncated, or name
 /// one path in two central directory records, `RESOURCE_EXHAUSTED` when the
 /// archive declares more entries than the call allows.
-pub fn open<'a>(bytes: &'a [u8], limits: &Effective) -> Result<MemoryArchive<'a>, Status> {
+pub fn open<'a>(upload: &'a Upload, limits: &Effective) -> Result<MemoryArchive<'a>, Status> {
+    let bytes = upload.bytes();
     if bytes.is_empty() {
         return Err(Status::invalid_argument(
             "the upload was empty; send the EPUB as one or more `chunk` frames",
@@ -145,13 +147,9 @@ pub fn open<'a>(bytes: &'a [u8], limits: &Effective) -> Result<MemoryArchive<'a>
     // and allocates for each, before the count below can be checked: a
     // 256 MiB upload of forged ZIP64 records costs it gigabytes. Each record
     // it parses starts with this signature, so the number of signatures in
-    // the upload bounds what it will build, and counting them is one pass
-    // over bytes already in memory. A conforming archive holds one per entry,
-    // plus whatever its stored payloads happen to contain.
-    let records = bytes
-        .windows(CENTRAL_RECORD_SIGNATURE.len())
-        .filter(|window| window == CENTRAL_RECORD_SIGNATURE)
-        .count();
+    // the upload bounds what it will build. A conforming archive holds one per
+    // entry, plus whatever its stored payloads happen to contain.
+    let records = upload.records();
     if records > limits.max_entries as usize {
         return Err(Status::resource_exhausted(format!(
             "the archive holds {records} central directory records, over the {} entries allowed",
@@ -548,7 +546,8 @@ mod tests {
             "the forgery is a readable archive, so only the count stops it"
         );
 
-        let status = open(&forged, &Effective::default()).expect_err("over the entry cap");
+        let status = open(&Upload::whole(&forged, false), &Effective::default())
+            .expect_err("over the entry cap");
         assert_eq!(status.code(), tonic::Code::ResourceExhausted);
         assert!(
             status.message().contains("central directory records"),
@@ -559,14 +558,18 @@ mod tests {
 
     #[test]
     fn opening_empty_bytes_is_a_caller_error() {
-        let status = open(&[], &Effective::default()).expect_err("no archive in zero bytes");
+        let status =
+            open(&Upload::new(false), &Effective::default()).expect_err("no archive in zero bytes");
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
     }
 
     #[test]
     fn opening_junk_is_a_caller_error() {
-        let status =
-            open(b"this is not a zip file at all", &Effective::default()).expect_err("not a zip");
+        let status = open(
+            &Upload::whole(b"this is not a zip file at all", false),
+            &Effective::default(),
+        )
+        .expect_err("not a zip");
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
     }
 }

@@ -18,6 +18,7 @@ use grpc_epub::metrics::{Metrics, Snapshot};
 use grpc_epub::proto::v1 as pb;
 use grpc_epub::proto::v1::epub_parse_service_client::EpubParseServiceClient;
 use grpc_epub::proto::v1::epub_parse_service_server::{EpubParseService, EpubParseServiceServer};
+use grpc_epub::upload::Upload;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -121,7 +122,7 @@ fn an_entry_stops_inflating_once_the_client_has_gone() {
     drop(rx);
     let sink = Sink::new(tx, PATIENCE, None);
     let outcome = extract::run(
-        &book_with_a_large_first_entry(),
+        &Upload::whole(&book_with_a_large_first_entry(), false),
         &Effective::default(),
         &metrics,
         &sink,
@@ -136,7 +137,8 @@ fn an_entry_stops_inflating_once_the_client_has_gone() {
 #[test]
 fn a_broken_book_is_no_answer_after_the_call_has_ended() {
     let metrics = Metrics::new();
-    let broken = |sink: &Sink| extract::run(b"", &Effective::default(), &metrics, sink);
+    let broken =
+        |sink: &Sink| extract::run(&Upload::new(false), &Effective::default(), &metrics, sink);
     let (tx, rx) = mpsc::channel(1);
     let sink = Sink::new(tx, PATIENCE, None);
     let outcome = broken(&sink);
@@ -162,7 +164,7 @@ fn an_entry_stops_inflating_once_the_deadline_has_passed() {
     let (tx, _rx) = mpsc::channel(1);
     let sink = Sink::new(tx, PATIENCE, None).with_deadline(Some(Instant::now()));
     let outcome = extract::run(
-        &book_with_a_large_first_entry(),
+        &Upload::whole(&book_with_a_large_first_entry(), false),
         &Effective::default(),
         &metrics,
         &sink,
@@ -180,7 +182,7 @@ type Events = mpsc::Receiver<Result<pb::ParseEpubResponse, tonic::Status>>;
 
 /// [`book_with_a_large_first_entry`], compressed to next to nothing, so that
 /// inflating the entry is all a parse does before it finds no book.
-fn small_book_with_a_large_first_entry() -> (Vec<u8>, Effective) {
+fn small_book_with_a_large_first_entry() -> (Upload, Effective) {
     let book = common::Builder::new()
         .add("mimetype", vec![b' '; LARGE])
         .build();
@@ -188,7 +190,7 @@ fn small_book_with_a_large_first_entry() -> (Vec<u8>, Effective) {
         max_compression_ratio: u32::MAX,
         ..Effective::default()
     };
-    (book, limits)
+    (Upload::whole(&book, false), limits)
 }
 
 /// Runs parses of a large entry until one ended while the entry was
@@ -300,7 +302,7 @@ fn a_shared_overlay_stops_being_parsed_at_the_deadline() {
     };
     let start = Instant::now();
     let sink = Sink::new(tx, PATIENCE, None).with_deadline(Some(start + Duration::from_secs(1)));
-    let outcome = extract::run(&book, &limits, &metrics, &sink);
+    let outcome = extract::run(&Upload::whole(&book, false), &limits, &metrics, &sink);
     let took = start.elapsed();
     let Outcome::Failed(status) = outcome else {
         panic!("the deadline passed, got {outcome:?}");

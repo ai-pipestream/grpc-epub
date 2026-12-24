@@ -243,6 +243,7 @@ version = "0.1.0"
 dependencies = [
  "hyper",
  "hyper-util",
+ "memchr",
  "prost",
  "prost-types",
  "quick-xml",

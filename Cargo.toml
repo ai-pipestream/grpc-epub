@@ -12,6 +12,8 @@ rust-version = "1.89"
 publish = false # Server binary; not a library for crates.io.
 
 [dependencies]
+# Finds the ZIP signatures in an upload; already under quick-xml.
+memchr = "2"
 prost = "0.14.6"
 # `google.protobuf.Value` in the vendored Document schema: prost maps the
 # well-known types to this crate rather than regenerating them.

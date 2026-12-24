@@ -28,12 +28,13 @@
 mod common;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use grpc_epub::extract::{self, Sink};
 use grpc_epub::limits::Effective;
 use grpc_epub::metrics::Metrics;
 use grpc_epub::proto::v1 as pb;
+use grpc_epub::upload::Upload;
 use tokio::sync::mpsc;
 
 /// Chapters in the fixtures below.
@@ -79,7 +80,12 @@ async fn the_stream_is_not_a_batch() {
     let counters = Arc::clone(&metrics);
     let parser = tokio::task::spawn_blocking(move || {
         let sink = Sink::new(tx, Duration::from_secs(10), None);
-        extract::run(&archive, &Effective::default(), &counters, &sink)
+        extract::run(
+            &Upload::whole(&archive, false),
+            &Effective::default(),
+            &counters,
+            &sink,
+        )
     });
 
     let first = rx
@@ -278,7 +284,12 @@ async fn a_reader_that_stalls_past_the_window_is_not_reported_as_gone() {
     let (tx, mut rx) = mpsc::channel(1);
     let parser = tokio::task::spawn_blocking(move || {
         let sink = Sink::new(tx, Duration::from_millis(100), None);
-        extract::run(&archive, &Effective::default(), &metrics, &sink)
+        extract::run(
+            &Upload::whole(&archive, false),
+            &Effective::default(),
+            &metrics,
+            &sink,
+        )
     });
 
     // Take `info`, then read nothing until the parser has given up.
@@ -304,7 +315,12 @@ async fn a_reader_that_hangs_up_is_reported_as_gone() {
     drop(rx);
     let outcome = tokio::task::spawn_blocking(move || {
         let sink = Sink::new(tx, Duration::from_secs(10), None);
-        extract::run(&archive, &Effective::default(), &metrics, &sink)
+        extract::run(
+            &Upload::whole(&archive, false),
+            &Effective::default(),
+            &metrics,
+            &sink,
+        )
     })
     .await
     .expect("the parser thread");
@@ -312,4 +328,87 @@ async fn a_reader_that_hangs_up_is_reported_as_gone() {
         matches!(outcome, extract::Outcome::Abandoned),
         "{outcome:?}"
     );
+}
+
+/// Prints how long a big book's `info` takes once its last chunk is sent, with
+/// and without a `Document`. Run it in release mode:
+/// `cargo test --release --test streaming -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "a measurement, not a check"]
+async fn time_from_the_last_chunk_to_info() {
+    const CHUNK: usize = 1 << 20;
+    for (mebibytes, emit_document) in [(20, false), (200, false), (20, true), (200, true)] {
+        // Every byte value as often as the next, as in a compressed picture.
+        let mut state = 1_u32;
+        let plate: Vec<u8> = std::iter::repeat_with(|| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .take(mebibytes << 20)
+        .collect();
+        let archive = common::shell()
+            .add(
+                common::OPF_PATH,
+                common::package(
+                    "<item id=\"c\" href=\"c.xhtml\" media-type=\"application/xhtml+xml\"/>",
+                    "<itemref idref=\"c\"/>",
+                ),
+            )
+            .add("OEBPS/c.xhtml", common::chapter_xhtml("One", "Text"))
+            .add_stored("OEBPS/plate.png", plate)
+            .build();
+        let mut harness = common::start().await;
+        let mut waits = Vec::new();
+        let mut totals = Vec::new();
+        for _ in 0..7 {
+            let (tx, rx) = mpsc::channel(4);
+            let options = pb::ParseOptions {
+                emit_document,
+                ..Default::default()
+            };
+            let frame = |frame| pb::ParseEpubRequest { frame: Some(frame) };
+            let begun = Instant::now();
+            tx.send(frame(pb::parse_epub_request::Frame::Options(options)))
+                .await
+                .expect("a reader");
+            let split = archive.len() - CHUNK;
+            let (most, last) = (archive[..split].to_vec(), archive[split..].to_vec());
+            let sender = tokio::spawn(async move {
+                for chunk in most.chunks(CHUNK) {
+                    let chunk = pb::parse_epub_request::Frame::Chunk(chunk.to_vec());
+                    tx.send(frame(chunk)).await.expect("a reader");
+                }
+                let sent = begun.elapsed();
+                // The server catches up, so that only what comes after the
+                // last chunk is timed.
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                let ended = Instant::now();
+                let last = pb::parse_epub_request::Frame::Chunk(last);
+                tx.send(frame(last)).await.expect("a reader");
+                (sent, ended)
+            });
+            let mut events = harness
+                .client
+                .parse_epub(tokio_stream::wrappers::ReceiverStream::new(rx))
+                .await
+                .expect("the call starts")
+                .into_inner();
+            let first = events.message().await.expect("no error").expect("an event");
+            let now = Instant::now();
+            assert!(matches!(
+                first.event,
+                Some(pb::parse_epub_response::Event::Info(_))
+            ));
+            let (sent, ended) = sender.await.expect("the sender");
+            waits.push(now - ended);
+            totals.push(sent + (now - ended));
+            while events.message().await.expect("no error").is_some() {}
+        }
+        waits.sort();
+        totals.sort();
+        println!(
+            "{mebibytes} MiB, document {emit_document}: {:?} after the last chunk, {:?} in all",
+            waits[3], totals[3]
+        );
+    }
 }
