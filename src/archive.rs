@@ -348,17 +348,22 @@ pub fn scan(archive: &mut MemoryArchive<'_>) -> Result<Scan, Status> {
 
 /// Inflate one entry under the budget.
 ///
+/// `progress` is called with the size of every chunk as it comes out of the
+/// decompressor, and an error from it stops the entry there.
+///
 /// # Errors
 ///
 /// `RESOURCE_EXHAUSTED` when the entry would take the call over its total
 /// inflated budget or exceeds the per-entry compression ratio; otherwise
-/// whatever [`zip_status`] makes of the failure.
-pub fn read_entry(
+/// whatever [`zip_status`] makes of the failure, or the error `progress`
+/// returned.
+pub fn read_entry<E: From<Status>>(
     archive: &mut MemoryArchive<'_>,
     entry: &EntryInfo,
     limits: &Effective,
     budget: &mut Budget,
-) -> Result<Vec<u8>, Status> {
+    mut progress: impl FnMut(u64) -> Result<(), E>,
+) -> Result<Vec<u8>, E> {
     // The free checks first, against what the archive says about itself.
     check_budget(entry.declared_size, budget.remaining, &entry.name)?;
     check_ratio(
@@ -388,10 +393,11 @@ pub fn read_entry(
         // central directory understating the entry.
         let inflated = out.len() + read;
         if inflated > ceiling {
-            return Err(exhausted(&entry.name, budget.remaining));
+            return Err(exhausted(&entry.name, budget.remaining).into());
         }
         check_ratio(inflated as u64, entry.compressed_size, limits, &entry.name)?;
         out.extend_from_slice(&chunk[..read]);
+        progress(read as u64)?;
     }
     drop(file);
 

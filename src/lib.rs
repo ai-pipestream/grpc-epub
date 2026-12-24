@@ -42,6 +42,7 @@
 
 pub mod archive;
 pub mod datetime;
+pub mod deadline;
 pub mod document_fold;
 pub mod extract;
 pub mod href;
@@ -51,6 +52,7 @@ pub mod nav;
 pub mod opf;
 pub mod proto;
 pub mod service;
+pub mod sink;
 pub mod smil;
 
 pub use document_fold::DocumentFold;

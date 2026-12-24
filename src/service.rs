@@ -24,6 +24,10 @@
 //! too slowly to finish, a byte at a time just inside the idle timeout, which
 //! the idle timeout alone would let hold its share forever.
 //!
+//! A caller's own deadline bounds all of it: the upload, the wait for a slot
+//! and the parse each end with `DEADLINE_EXCEEDED` once it has passed. See
+//! [`crate::deadline`].
+//!
 //! The parse itself runs on [`tokio::task::spawn_blocking`], because inflating
 //! is CPU-bound and would otherwise occupy an async worker for the length of a
 //! book. [`crate::extract::Sink`] carries backpressure across that boundary:
@@ -37,6 +41,7 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
+use crate::deadline::CallDeadline;
 use crate::extract::{self, Outcome, Sink};
 use crate::limits::Limits;
 use crate::metrics::Metrics;
@@ -198,13 +203,17 @@ impl pb::epub_parse_service_server::EpubParseService for EpubGrpc {
         &self,
         request: Request<Streaming<pb::ParseEpubRequest>>,
     ) -> Result<Response<Self::ParseEpubStream>, Status> {
+        let deadline = CallDeadline::of(&request)?;
         let mut inbound = request.into_inner();
         let clock = UploadClock::start(self.idle_timeout, self.upload_timeout);
 
         // Options first, so every way the request can be rejected outright is
         // resolved before the response stream opens. Once it is open, only the
         // parse can end it badly.
-        let options = match clock.next_frame(&mut inbound).await? {
+        let first = deadline
+            .bound("before `options` arrived", clock.next_frame(&mut inbound))
+            .await?;
+        let options = match first {
             Some(pb::ParseEpubRequest {
                 frame: Some(pb::parse_epub_request::Frame::Options(options)),
             }) => options,
@@ -224,16 +233,24 @@ impl pb::epub_parse_service_server::EpubParseService for EpubGrpc {
         // The upload is bounded by the process-wide budget as it is read; see
         // the module documentation for why it is read before the slot is
         // taken rather than after.
-        let (bytes, upload) = self
-            .receive(&mut inbound, &clock, effective.max_document_bytes)
+        let (bytes, upload) = deadline
+            .bound(
+                "before the upload was complete",
+                self.receive(&mut inbound, &clock, effective.max_document_bytes),
+            )
             .await?;
 
         // Acquired before the upload is handed to a thread, so the slots
         // count calls that are actually inflating.
-        let permit = Arc::clone(&self.parse_slots)
-            .acquire_owned()
-            .await
-            .map_err(|_| Status::unavailable("the server is shutting down"))?;
+        let slots = Arc::clone(&self.parse_slots);
+        let permit = deadline
+            .bound("while the call waited for a parse slot", async {
+                slots
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| Status::unavailable("the server is shutting down"))
+            })
+            .await?;
 
         self.metrics.parse_started();
         let metrics = Arc::clone(&self.metrics);
@@ -247,7 +264,7 @@ impl pb::epub_parse_service_server::EpubParseService for EpubGrpc {
             .then(crate::document_fold::DocumentFold::for_this_build);
 
         let handle = tokio::task::spawn_blocking(move || {
-            let sink = Sink::new(tx, CONSUMER_STALL, fold);
+            let sink = Sink::new(tx, CONSUMER_STALL, fold).with_deadline(deadline.at());
             extract::run(&bytes, &effective, &metrics, &sink)
         });
 
@@ -263,7 +280,7 @@ impl pb::epub_parse_service_server::EpubParseService for EpubGrpc {
                     None
                 }
                 Ok(Outcome::Abandoned) => {
-                    metrics.parse_failed();
+                    metrics.parse_abandoned();
                     None
                 }
                 Ok(Outcome::Stalled(status) | Outcome::Failed(status)) => {
@@ -280,10 +297,9 @@ impl pb::epub_parse_service_server::EpubParseService for EpubGrpc {
             // so its share of the budget is free again.
             drop(upload);
             // Freed first: a stalled client may never make room for the
-            // status, and the slot and the budget must not wait on it. Only
-            // this small task does, and only for one more stall window.
+            // status, and the slot and the budget must not wait on it.
             if let Some(status) = status {
-                let _ = supervisor.send_timeout(Err(status), CONSUMER_STALL).await;
+                end_with(&supervisor, status).await;
             }
         });
 
@@ -393,6 +409,10 @@ impl EpubGrpc {
             bytes.extend_from_slice(&chunk);
         }
         self.metrics.uploaded(bytes.len() as u64);
+        // tonic reports a request its client cancelled as one that ended. The
+        // transport knows better, and drops this future at its next pause, so
+        // there has to be one before half a book is taken for a whole one.
+        tokio::task::yield_now().await;
         Ok((bytes, held))
     }
 
@@ -499,6 +519,15 @@ fn after(wait: Duration) -> tokio::time::Instant {
     now.checked_add(wait).unwrap_or(now + FOREVER)
 }
 
+/// End a response stream with `status`, once its client has made room for it.
+///
+/// This waits for as long as the stream is open and holds nothing but the
+/// status. Giving up earlier would end a cut-off book like a whole one.
+async fn end_with(tx: &mpsc::Sender<Result<pb::ParseEpubResponse, Status>>, status: Status) {
+    // The only failure is a client that has gone, which needs no status.
+    let _ = tx.send(Err(status)).await;
+}
+
 /// Render a `JoinError` into something worth putting on the wire.
 fn panic_detail(join: tokio::task::JoinError) -> String {
     if !join.is_panic() {
@@ -511,4 +540,29 @@ fn panic_detail(join: tokio::task::JoinError) -> String {
         .or_else(|| payload.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "unknown panic".to_owned());
     format!("the parser panicked, which is a bug in grpc-epub: {detail}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_reads_late_still_gets_the_status() {
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(Ok(pb::ParseEpubResponse::default()))
+            .await
+            .expect("room for one event");
+        let ending = tokio::spawn(async move {
+            end_with(&tx, Status::deadline_exceeded("cut short")).await;
+        });
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert!(rx.recv().await.expect("the event").is_ok());
+        let last = rx.recv().await.expect("not a clean end");
+        assert_eq!(
+            last.expect_err("the status").code(),
+            tonic::Code::DeadlineExceeded
+        );
+        ending.await.expect("no panic");
+        assert!(rx.recv().await.is_none());
+    }
 }
