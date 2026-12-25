@@ -356,6 +356,39 @@ async fn an_overlay_reached_by_two_paths_is_inflated_once() {
     );
 }
 
+/// Nor is a path always one entry: when no entry has the decoded name, each
+/// href falls back to the entry it spells.
+#[tokio::test]
+async fn two_overlays_with_one_path_keep_their_own_cues() {
+    let manifest = "\
+        <item id=\"c1\" href=\"text/chap1.xhtml\" media-type=\"application/xhtml+xml\" media-overlay=\"o1\"/>\
+        <item id=\"c2\" href=\"text/chap2.xhtml\" media-type=\"application/xhtml+xml\" media-overlay=\"o2\"/>\
+        <item id=\"o1\" href=\"a%20b/o.smil\" media-type=\"application/smil+xml\"/>\
+        <item id=\"o2\" href=\"a%20b%2Fo.smil\" media-type=\"application/smil+xml\"/>";
+    let smil = |text: &str| format!("<smil><body><par><text src=\"{text}\"/></par></body></smil>");
+    let book = common::shell()
+        .add(
+            common::OPF_PATH,
+            common::package(manifest, "<itemref idref=\"c1\"/><itemref idref=\"c2\"/>"),
+        )
+        .add(common::CHAP1, common::chapter_xhtml("One", "Text"))
+        .add(common::CHAP2, common::chapter_xhtml("Two", "Text"))
+        .add("OEBPS/a%20b/o.smil", smil("one.xhtml"))
+        .add("OEBPS/a%20b%2Fo.smil", smil("two.xhtml"))
+        .build();
+    let options = pb::ParseOptions {
+        parse_media_overlays: Some(true),
+        ..Default::default()
+    };
+    let harness = common::start().await;
+    let events = harness.parse(&book, options).await.expect("it parses");
+    let texts: Vec<_> = common::overlays(&events)
+        .iter()
+        .map(|overlay| &overlay.cues[0].text_href[..])
+        .collect();
+    assert_eq!(texts, ["OEBPS/a b/one.xhtml", "OEBPS/a b/two.xhtml"]);
+}
+
 #[tokio::test]
 async fn an_epub_2_book_falls_back_to_its_ncx() {
     let harness = common::start().await;
