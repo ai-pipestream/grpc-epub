@@ -259,10 +259,10 @@ fn an_entry_stops_inflating_when_the_deadline_passes() {
     assert_eq!(status.code(), Code::DeadlineExceeded, "{status:?}");
 }
 
-/// An overlay that many chapters share is parsed again for each of them. One
-/// without cues sends no event, so nothing else ends that work.
+/// An overlay that many chapters share is parsed once. Parsed again for each of
+/// them, this small book took minutes.
 #[test]
-fn a_shared_overlay_stops_being_parsed_at_the_deadline() {
+fn a_shared_overlay_is_parsed_once() {
     const CHAPTERS: usize = 3000;
     let manifest: String = (0..CHAPTERS)
         .map(|at| {
@@ -300,15 +300,10 @@ fn a_shared_overlay_stops_being_parsed_at_the_deadline() {
         parse_media_overlays: true,
         ..Effective::default()
     };
-    let start = Instant::now();
-    let sink = Sink::new(tx, PATIENCE, None).with_deadline(Some(start + Duration::from_secs(1)));
+    let in_time = Instant::now() + Duration::from_secs(20);
+    let sink = Sink::new(tx, PATIENCE, None).with_deadline(Some(in_time));
     let outcome = extract::run(&Upload::whole(&book), &limits, &metrics, &sink);
-    let took = start.elapsed();
-    let Outcome::Failed(status) = outcome else {
-        panic!("the deadline passed, got {outcome:?}");
-    };
-    assert_eq!(status.code(), Code::DeadlineExceeded, "{status:?}");
-    assert!(took < Duration::from_secs(6), "it went on for {took:?}");
+    assert!(matches!(outcome, Outcome::Complete), "{outcome:?}");
 }
 
 /// A client that cancels its upload has not sent a book: what arrived is not
@@ -448,6 +443,45 @@ async fn a_whole_book_that_is_not_read_in_time_ends_at_the_deadline() {
         }
     };
     assert_eq!(status.code(), Code::DeadlineExceeded, "{status:?}");
+}
+
+/// A failed call that nobody reads is cut short after the stall limit too, and
+/// not only at a deadline: its client gets the book's own error, without the
+/// chapters it left lying.
+#[tokio::test]
+async fn a_failed_call_that_nobody_reads_drops_its_events() {
+    let service = grpc_epub::EpubGrpc::with_metrics(Limits::default(), Metrics::new())
+        .with_consumer_stall(Duration::from_millis(300));
+    let metrics = service.metrics();
+    let harness = common::serve_on(service.into_service(), metrics, Some(WINDOW)).await;
+    let mut book = common::long_book(5, 1024 * 1024);
+    common::patch_declared_size(&mut book, "OEBPS/text/chap4.xhtml", 10);
+    let mut stream = untimed_client(&harness)
+        .await
+        .parse_epub(Request::new(upload(book)))
+        .await
+        .expect("open the call")
+        .into_inner();
+    wait_for(&harness.metrics, "the end of the parse", |now| {
+        now.parses_failed > 0
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let mut chapters = 0;
+    let status = loop {
+        match stream.message().await {
+            Ok(Some(event)) => {
+                chapters += usize::from(matches!(
+                    event.event,
+                    Some(pb::parse_epub_response::Event::Chapter(_))
+                ));
+            }
+            Ok(None) => panic!("a broken book ended well"),
+            Err(status) => break status,
+        }
+    };
+    assert!(status.message().contains("chap4"), "{status:?}");
+    assert!(chapters < 4, "all {chapters} chapters were kept");
 }
 
 /// A client that stops reading ends its call, and hears so when it reads again:

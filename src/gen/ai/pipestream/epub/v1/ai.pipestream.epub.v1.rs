@@ -687,9 +687,11 @@ pub enum ParseWarningCode {
     /// event sent for it holds only part of it. `href` names the file, and
     /// `message` says why: the XML error or the entry or cue cap, with the byte
     /// it stopped at, or how many table-of-contents entries were nested too
-    /// deep to read. A file that yielded
-    /// nothing at all before breaking is reported as METADATA instead, and no
-    /// event is sent for it.
+    /// deep to read. A file that yielded nothing at all before breaking is
+    /// reported as METADATA instead, and no event is sent for it. So is one too
+    /// large to be read. When the cues of all chapters together take too much
+    /// memory, `href` names the first overlay that was left out, with every one
+    /// after it.
     IncompleteStructure = 7,
 }
 impl ParseWarningCode {

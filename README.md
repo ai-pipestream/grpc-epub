@@ -101,6 +101,12 @@ more when the server's `max_entries` is raised) and 10 000 metadata elements.
 It, `container.xml` and `encryption.xml` may be 16 MiB each. A book past one
 of them is refused with `RESOURCE_EXHAUSTED` before any event.
 
+The navigation document and each media overlay may be 16 MiB too. A larger one
+is not read, which is a warning on `status`; the book is still sent. The cues
+of one book may take 256 MiB in memory, which is more than a million. They
+count once for every chapter they are sent for, and the overlays past that are
+left out with a warning.
+
 **Response.** A successful stream is exactly one `info`, then `chapter` events
 in spine order interleaved with `resource` events in archive order, then, only
 when `emit_document` was set, one `document`, then one `status`.
@@ -340,6 +346,7 @@ network on the parse path.
 | `src/encryption.rs` | `encryption.xml`: which entries are font-obfuscated, and which books are DRM'd |
 | `src/nav.rs` | the EPUB 3 navigation document and the EPUB 2 NCX |
 | `src/smil.rs` | media-overlay cues and SMIL clock values |
+| `src/extract/overlays.rs` | the overlay pass: each overlay read once, the cap on a book's cues |
 | `src/href.rs` | path normalization and the traversal policy |
 | `src/extract.rs` | the parse driver and the emission order |
 | `src/document_fold.rs` | the opt-in Document projection and its integrity checker |

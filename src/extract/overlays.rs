@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The pass that sends a book's media overlays.
+
+use std::collections::HashMap;
+
+use super::{Resolved, Warnings};
+use crate::proto::v1 as pb;
+use crate::sink::{Abort, Sink};
+use crate::smil::Overlay;
+
+/// Most memory the cues of one book may take, counted once for every chapter
+/// they go out for.
+///
+/// Any number of manifest items may name one overlay, so a small book could
+/// ask for the same cues thousands of times. This is room for more than a
+/// million ordinary cues, a Bible with one for every word.
+pub const MAX_CUE_BYTES: usize = 256 << 20;
+
+/// Every `(narrated item, its overlay)` pair the manifest declares.
+///
+/// Both halves are manifest positions. The `media-overlay` attribute names an
+/// item `id`, so an attribute pointing at nothing yields no pair rather than a
+/// dangling one.
+pub(super) fn links(
+    resolved: &[Resolved<'_>],
+    by_id: &HashMap<&str, usize>,
+) -> Vec<(usize, usize)> {
+    resolved
+        .iter()
+        .enumerate()
+        .filter_map(|(position, target)| {
+            let overlay = *by_id.get(target.item.media_overlay.as_str())?;
+            // An overlay whose href is no archive path has no path to report.
+            resolved[overlay]
+                .unusable
+                .is_none()
+                .then_some((position, overlay))
+        })
+        .collect()
+}
+
+/// Send the cues of every narrated item, reading each overlay once.
+///
+/// `read` gets the archive entry of an overlay and reports what is wrong with
+/// it. Overlays past [`MAX_CUE_BYTES`] are left out with a warning.
+pub(super) fn emit(
+    links: &[(usize, usize)],
+    resolved: &[Resolved<'_>],
+    mut read: impl FnMut(usize, &mut Warnings) -> Result<Overlay, Abort>,
+    warnings: &mut Warnings,
+    sink: &Sink,
+) -> Result<(), Abort> {
+    // An overlay is held from its first chapter to its last. What is held has
+    // been sent, so the cap bounds it too.
+    let last_use: HashMap<usize, usize> = links
+        .iter()
+        .enumerate()
+        .filter_map(|(at, (_, overlay))| resolved[*overlay].entry.map(|entry| (entry, at)))
+        .collect();
+    let mut held: HashMap<usize, Overlay> = HashMap::new();
+    let mut room = MAX_CUE_BYTES;
+    for (at, (position, overlay)) in links.iter().enumerate() {
+        let Some(entry) = resolved[*overlay].entry else {
+            continue;
+        };
+        let parsed = match held.remove(&entry) {
+            Some(parsed) => parsed,
+            None => read(entry, warnings)?,
+        };
+        if !parsed.is_empty() {
+            let chapter = &resolved[*position].path;
+            let Some(left) = room.checked_sub(size(&parsed, chapter)) else {
+                warnings.push(
+                    pb::ParseWarningCode::IncompleteStructure,
+                    &resolved[*overlay].path,
+                    format!(
+                        "the cues of this book take more than {MAX_CUE_BYTES} bytes, so its \
+                         last {} media overlays, from this one on, were left out",
+                        links.len() - at
+                    ),
+                );
+                return Ok(());
+            };
+            room = left;
+            sink.emit(event(&parsed, chapter))?;
+        }
+        if last_use[&entry] > at {
+            held.insert(entry, parsed);
+        }
+    }
+    Ok(())
+}
+
+/// Warn about what could not be read of an overlay.
+pub(super) fn report(parsed: &Overlay, path: &str, warnings: &mut Warnings) {
+    if parsed.is_empty() {
+        warnings.push(
+            pb::ParseWarningCode::Metadata,
+            path,
+            match &parsed.broken_at {
+                Some(broken) => {
+                    format!("the media overlay broke before declaring any cue: {broken}")
+                }
+                None => "the media overlay declared no cues this server could read".to_owned(),
+            },
+        );
+        return;
+    }
+    if let Some(broken) = &parsed.broken_at {
+        warnings.push(
+            pb::ParseWarningCode::IncompleteStructure,
+            path,
+            format!(
+                "the media overlay stopped being readable part way through, so it \
+                 holds only the {} cues before the break: {broken}",
+                parsed.cues.len()
+            ),
+        );
+    }
+    if parsed.unreadable_clocks > 0 {
+        warnings.push(
+            pb::ParseWarningCode::Metadata,
+            path,
+            format!(
+                "{} clip bounds in the media overlay are not SMIL clock values; those \
+                 cues carry no start or end time rather than a zero one",
+                parsed.unreadable_clocks
+            ),
+        );
+    }
+}
+
+/// What the event for one chapter takes in memory.
+fn size(overlay: &Overlay, chapter: &str) -> usize {
+    let cues = overlay.cues.iter().map(|cue| {
+        size_of::<pb::MediaOverlayCue>()
+            + cue.text_href.len()
+            + cue.audio_href.len()
+            + cue.identifier.len()
+    });
+    overlay.source_href.len() + chapter.len() + cues.sum::<usize>()
+}
+
+/// The event that gives `chapter` its cues.
+fn event(overlay: &Overlay, chapter: &str) -> pb::parse_epub_response::Event {
+    let cues = overlay.cues.iter().map(|cue| pb::MediaOverlayCue {
+        text_href: cue.text_href.clone(),
+        audio_href: cue.audio_href.clone(),
+        start_time: cue.start_time,
+        end_time: cue.end_time,
+        identifier: cue.identifier.clone(),
+    });
+    pb::parse_epub_response::Event::MediaOverlay(pb::MediaOverlay {
+        source_href: overlay.source_href.clone(),
+        chapter_href: chapter.to_owned(),
+        cues: cues.collect(),
+    })
+}
