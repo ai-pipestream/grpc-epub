@@ -148,7 +148,8 @@ What it contains is the skeleton of the book:
   `media_type`, `linear`, `spine_index`, `properties`, the overlay href and,
   when the overlays were parsed, its cues) and the collector stamp on
   `GroupItem.source`.
-- One `PictureItem` per emitted image resource, its manifest id in
+- One `PictureItem` per emitted image resource, and per image left out for
+  `max_resource_bytes`, its manifest id in
   `PictureMeta.source_id`; the cover is `DocumentMeta.cover`, a ref to it.
 - The stream's warnings in `Document.warnings`, each with a fleet
   `WarningCode`.
@@ -185,7 +186,8 @@ commonly cap receives at 4 MiB, so `ImageRef.uri` is a pointer, not a data URI:
 
 ```text
 epub:OEBPS/images/cover.png    the `resource` event with that href carries the bytes
-                               (the `chapter` event, for an image spine item)
+                               (the `chapter` event, for an image spine item;
+                               none, for an image over `max_resource_bytes`)
 ```
 
 `ImageRef.size` is left unset because nothing here decodes an image, and `prov`
@@ -294,7 +296,8 @@ What tells an operator how to size the server:
 - `time_to_info_ms_total` divided by `infos_emitted`: how long a client waits
   for the first event once its book is there. `parse_ms_total` divided by
   `parses_started`: how long a parse takes, with the time it waits for a client
-  that reads slowly.
+  that reads slowly. Both begin once the call has its parse slot; the wait for
+  one is in `slot_wait_ms_total`.
 
 A parse looks whether its client is still there, and whether the deadline of
 the call has passed, after every 64 KiB it inflates, before it parses an entry

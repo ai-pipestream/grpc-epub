@@ -20,6 +20,7 @@ use grpc_epub::metrics::{self, Metrics};
 use grpc_epub::metrics_http;
 use grpc_epub::proto::{self, v1 as pb};
 use grpc_epub::service::EpubGrpc;
+use tonic::transport::server::TcpIncoming;
 
 /// Default listen address when `GRPC_EPUB_ADDR` is not set.
 const DEFAULT_ADDR: &str = "0.0.0.0:50064";
@@ -144,10 +145,17 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     )?)
     .unwrap_or(DEFAULT_WINDOW_BYTES);
 
+    // Bound before the line below, which is what a script waits for. The
+    // server's own options for a connection hold only for a port it binds.
+    let incoming = TcpIncoming::bind(addr)?
+        .with_nodelay(Some(true))
+        .with_keepalive(Some(Duration::from_secs(60)));
+
     eprintln!(
-        "grpc-epub listening on {addr} (http2 window {window} bytes, \
+        "grpc-epub listening on {} (http2 window {window} bytes, \
          max upload {} MiB, max inflated {} MiB, max entries {}, \
          idle timeout {} s, upload timeout {} s)",
+        incoming.local_addr()?,
         limits.max_document_bytes / grpc_epub::limits::MIB,
         limits.max_uncompressed_bytes / grpc_epub::limits::MIB,
         limits.max_entries,
@@ -159,7 +167,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .add_service(health_service)
         .add_service(reflection)
         .add_service(epub)
-        .serve_with_shutdown(addr, shutdown_signal())
+        .serve_with_incoming_shutdown(incoming, shutdown_signal())
         .await?;
 
     println!("{}", counters.snapshot());

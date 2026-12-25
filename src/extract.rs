@@ -153,8 +153,8 @@ struct Resolved<'a> {
 /// against the total decompression budget and make
 /// `ParseStatus.uncompressed_bytes` a number that answers no question.
 ///
-/// Only bytes the walk will send are held, and the walk takes each back when
-/// it sends it, so nothing in here outlives the walk.
+/// The walk takes each back when it sends it. One that is over
+/// `ParseOptions.max_resource_bytes` stays until the walk ends.
 #[derive(Default)]
 struct Preread {
     /// Inflated bytes by entry position.

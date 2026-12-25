@@ -104,12 +104,14 @@ pub struct ParseOptions {
     ///
     /// A larger one that the include options selected is not inflated. It is
     /// counted in `ParseStatus.resources_skipped` and named by a
-    /// RESOURCE_TOO_LARGE warning. The `document` event still has the picture of
-    /// an image that was left out this way. For a client that would throw a large image
-    /// away: without this its bytes are inflated, charged to
-    /// `max_uncompressed_mib` and sent first.
+    /// RESOURCE_TOO_LARGE warning, as long as `ParseStatus.warnings` has room for
+    /// it. The `document` event still has the picture of an image that was left
+    /// out this way. For a client that would throw a large image away: without
+    /// this its bytes are inflated, charged to `max_uncompressed_mib` and sent
+    /// first.
     ///
-    /// Chapters are not affected, nor is an image that is itself a spine item.
+    /// Chapters are not affected, nor is an image that is a spine item without an
+    /// XHTML fallback. With one, the image is a resource like any other.
     /// Neither is reading the navigation document and the media overlays for
     /// their events.
     #[prost(uint64, tag="11")]
@@ -327,8 +329,8 @@ pub struct Chapter {
     /// the HTML collector reads. `href`, `media_type`, `content` and `properties`
     /// then describe the fallback, `idref` still names the spine item, and the
     /// spine item's own bytes go out as an ordinary `resource` event when the
-    /// include options select its kind, so the fallback's references to it
-    /// resolve. A spine item with no such fallback is the chapter itself,
+    /// include options select its kind and `ParseOptions.max_resource_bytes`
+    /// allows its size, so the fallback's references to it resolve. A spine item with no such fallback is the chapter itself,
     /// whatever its media type.
     #[prost(string, tag="9")]
     pub primary_href: ::prost::alloc::string::String,
@@ -818,7 +820,8 @@ pub mod parse_epub_response {
         /// A lossy structural projection of the events above, not a replacement
         /// for them. It holds the OPF metadata, one `GROUP_LABEL_CHAPTER` group
         /// per spine item in spine order, and one `PictureItem` per emitted image
-        /// resource; it holds no bytes. Chapter XHTML is deliberately not parsed
+        /// resource and per image left out for `ParseOptions.max_resource_bytes`;
+        /// it holds no bytes. Chapter XHTML is deliberately not parsed
         /// here, so the chapter groups arrive empty and the HTML collector's items
         /// merge into them downstream. The exception is a spine item that is
         /// itself an image, with no XHTML fallback: its group holds its picture.
