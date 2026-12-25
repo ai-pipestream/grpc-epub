@@ -126,9 +126,9 @@ message ParseOptions {
   // this its bytes are inflated, charged to `max_uncompressed_mib` and sent
   // first.
   //
-  // Chapters are not affected, nor is an image that is a spine item without an
-  // XHTML fallback. With one, the image is a resource like any other.
-  // Neither is reading the navigation document and the media overlays for
+  // Chapters are not affected, nor is an image that is a spine item and its own
+  // chapter. One that is read through an XHTML or HTML fallback, see
+  // `Chapter.primary_href`, is a resource like any other. Neither is reading the navigation document and the media overlays for
   // their events.
   uint64 max_resource_bytes = 11;
 }
@@ -398,8 +398,8 @@ message Chapter {
   // then describe the fallback, `idref` still names the spine item, and the
   // spine item's own bytes go out as an ordinary `resource` event when the
   // include options select its kind and `ParseOptions.max_resource_bytes`
-  // allows its size, so the fallback's references to it resolve. A spine item with no such fallback is the chapter itself,
-  // whatever its media type.
+  // allows its size, so the fallback's references to it resolve. A spine item
+  // with no such fallback is the chapter itself, whatever its media type.
   string primary_href = 9;
 }
 

@@ -92,7 +92,7 @@ only ever be lowered from the wire. Zero means "use the server default".
 | `include_images` | emit image resources (absent = true) |
 | `include_stylesheets` | emit CSS (absent = false) |
 | `include_all_resources` | emit fonts, audio, video and everything else too (absent = false) |
-| `max_resource_bytes` | largest resource to send, by inflated size (0 = any); a larger one is not inflated, is counted as skipped and named by a `RESOURCE_TOO_LARGE` warning. Chapters are always sent |
+| `max_resource_bytes` | largest resource to send, by inflated size (0 = any); a larger one is not inflated, is counted as skipped and named by a `RESOURCE_TOO_LARGE` warning. Chapters are always sent; the image of a page that is read through its fallback page is a resource |
 | `emit_document` | also fold the call into one `Document` event (default false) |
 
 The package document has fixed limits of its own, because a small archive can
@@ -157,7 +157,7 @@ What it contains is the skeleton of the book:
 The chapter groups have no children, on purpose: chapter XHTML is not parsed
 here, and the groups exist so the HTML collector's items can merge into them
 downstream. The exception is a spine item that is itself an image with no XHTML
-fallback, a comic page: its group holds its picture. Non-image resources
+or HTML fallback, a comic page: its group holds its picture. Non-image resources
 (stylesheets, fonts, media, the nav document) are not projected at all; the
 Document schema has no item kind for them, and they are already on the typed
 stream in full.

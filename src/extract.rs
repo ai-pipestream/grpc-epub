@@ -107,9 +107,17 @@ const MAX_QUOTED_CHARS: usize = 120;
 /// Synchronous on purpose: inflating is CPU-bound, so the caller runs this on
 /// [`tokio::task::spawn_blocking`] and [`Sink`] bridges back to the async
 /// channel. Everything stays in memory; nothing is written anywhere.
+///
+/// The time to the first event is counted from `started`, when the call got its
+/// parse slot: it can wait for a thread after that.
 #[must_use]
-pub fn run(upload: &Upload, limits: &Effective, metrics: &Metrics, sink: &Sink) -> Outcome {
-    let started = Instant::now();
+pub fn run(
+    upload: &Upload,
+    limits: &Effective,
+    metrics: &Metrics,
+    sink: &Sink,
+    started: Instant,
+) -> Outcome {
     let parsed = parse(upload, limits, metrics, sink, started).map_err(|abort| match abort {
         // What is wrong with the book is no answer to a call that is over.
         Abort::Failed(status) => sink.check().err().unwrap_or(Abort::Failed(status)),
@@ -153,8 +161,8 @@ struct Resolved<'a> {
 /// against the total decompression budget and make
 /// `ParseStatus.uncompressed_bytes` a number that answers no question.
 ///
-/// The walk takes each back when it sends it. One that is over
-/// `ParseOptions.max_resource_bytes` stays until the walk ends.
+/// The walk takes each back when it reaches its entry, also one that is over
+/// `ParseOptions.max_resource_bytes`, whose bytes are dropped there.
 #[derive(Default)]
 struct Preread {
     /// Inflated bytes by entry position.

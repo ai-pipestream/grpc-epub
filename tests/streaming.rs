@@ -85,6 +85,7 @@ async fn the_stream_is_not_a_batch() {
             &Effective::default(),
             &counters,
             &sink,
+            std::time::Instant::now(),
         )
     });
 
@@ -291,6 +292,7 @@ async fn a_reader_that_stalls_past_the_window_is_not_reported_as_gone() {
             &Effective::default(),
             &metrics,
             &sink,
+            std::time::Instant::now(),
         )
     });
 
@@ -322,6 +324,7 @@ async fn a_reader_that_hangs_up_is_reported_as_gone() {
             &Effective::default(),
             &metrics,
             &sink,
+            std::time::Instant::now(),
         )
     })
     .await
@@ -413,4 +416,41 @@ async fn time_from_the_last_chunk_to_info() {
             waits[3], totals[3]
         );
     }
+}
+
+/// With its slot taken a call can still wait for a thread to parse on. The
+/// client waits for its first event all that time, so the time to it has to
+/// count from the slot, as the README says and as the whole parse does.
+#[test]
+fn the_time_to_the_first_event_counts_the_wait_for_a_thread() {
+    const HELD: Duration = Duration::from_millis(600);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let times = runtime.block_on(async {
+        let harness = common::start().await;
+        let metrics = Arc::clone(&harness.metrics);
+        let (held, holding) = std::sync::mpsc::channel();
+        // Keeps the only thread until the call has had its slot for a while.
+        let holder = tokio::task::spawn_blocking(move || {
+            held.send(()).expect("the test waits");
+            while metrics.snapshot().parses_started == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(HELD);
+        });
+        holding.recv().expect("the thread is held");
+        harness.parse_ok(&common::minimal()).await;
+        holder.await.expect("the holder ends");
+        harness.metrics.snapshot()
+    });
+    assert_eq!(times.infos_emitted, 1);
+    assert!(
+        u128::from(times.time_to_info_ms_total) >= HELD.as_millis(),
+        "the wait for a thread is missing: {} ms",
+        times.time_to_info_ms_total
+    );
 }

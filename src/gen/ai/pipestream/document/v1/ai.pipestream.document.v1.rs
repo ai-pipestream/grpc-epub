@@ -1040,6 +1040,11 @@ pub struct ProvenanceItem {
     /// Unset when the reader gives none: unknown, not zero.
     #[prost(double, optional, tag="9")]
     pub confidence: ::core::option::Option<f64>,
+    /// Which record of a record-oriented source (a fixed-length mainframe file)
+    /// the content was read from: zero-based, and counted over all records that
+    /// the collector read, whichever table each went to.
+    #[prost(uint64, optional, tag="10")]
+    pub record_index: ::core::option::Option<u64>,
 }
 /// LineSpan is a half-open 1-based source line range.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -1858,6 +1863,10 @@ pub struct GraphCell {
     pub prov: ::core::option::Option<ProvenanceItem>,
     #[prost(message, optional, tag="6")]
     pub item_ref: ::core::option::Option<RefItem>,
+    /// For a dimension of an XBRL fact: the part of the fact's context that
+    /// the dimension stands in.
+    #[prost(enumeration="XbrlContextPart", tag="7")]
+    pub xbrl_context_part: i32,
 }
 /// GraphLink is an edge in the key-value graph.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -2502,6 +2511,20 @@ pub struct XmlDocumentMeta {
     /// The namespace of the source's root element.
     #[prost(string, optional, tag="2")]
     pub root_namespace: ::core::option::Option<::prost::alloc::string::String>,
+    /// The root element's name in the document type declaration
+    /// (`<!DOCTYPE name ...>`), when the source has one.
+    #[prost(string, optional, tag="3")]
+    pub doctype_name: ::core::option::Option<::prost::alloc::string::String>,
+    /// The public identifier of the document type declaration.
+    #[prost(string, optional, tag="4")]
+    pub public_id: ::core::option::Option<::prost::alloc::string::String>,
+    /// The system identifier of the document type declaration, as written. It
+    /// is a record of what the source says: the collector does not fetch it.
+    #[prost(string, optional, tag="5")]
+    pub system_id: ::core::option::Option<::prost::alloc::string::String>,
+    /// The character encoding that the XML declaration names, as written.
+    #[prost(string, optional, tag="6")]
+    pub encoding: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// Identifier is one source-scoped identifier.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -5623,6 +5646,40 @@ impl GraphCellLabel {
             "GRAPH_CELL_LABEL_KEY" => Some(Self::Key),
             "GRAPH_CELL_LABEL_VALUE" => Some(Self::Value),
             "GRAPH_CELL_LABEL_CHECKBOX" => Some(Self::Checkbox),
+            _ => None,
+        }
+    }
+}
+/// XbrlContextPart names the two places where an XBRL context can carry a
+/// dimension.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum XbrlContextPart {
+    Unspecified = 0,
+    /// The context's `segment`, which narrows down the reporting entity.
+    Segment = 1,
+    /// The context's `scenario`, which says what kind of figure it is (actual,
+    /// budgeted, restated).
+    Scenario = 2,
+}
+impl XbrlContextPart {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "XBRL_CONTEXT_PART_UNSPECIFIED",
+            Self::Segment => "XBRL_CONTEXT_PART_SEGMENT",
+            Self::Scenario => "XBRL_CONTEXT_PART_SCENARIO",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "XBRL_CONTEXT_PART_UNSPECIFIED" => Some(Self::Unspecified),
+            "XBRL_CONTEXT_PART_SEGMENT" => Some(Self::Segment),
+            "XBRL_CONTEXT_PART_SCENARIO" => Some(Self::Scenario),
             _ => None,
         }
     }
