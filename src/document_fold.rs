@@ -903,16 +903,16 @@ fn non_empty(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
-/// The fleet code a wire warning code stands for: what a consumer of the
-/// Document can rely on when it sees one.
+/// The fleet code a consumer of the Document sees for a wire warning code.
 const fn fleet_warning_code(code: pb::ParseWarningCode) -> doc::WarningCode {
     match code {
         pb::ParseWarningCode::Unspecified => doc::WarningCode::Unspecified,
-        // Left out by rule: an excluded kind, a nested archive, an
-        // obfuscated resource, an entry whose name is not a usable path.
+        // Left out by rule: an excluded kind, a nested archive, an obfuscated
+        // or too large resource, an entry whose name is not a usable path.
         pb::ParseWarningCode::ResourceKindExcluded
         | pb::ParseWarningCode::NestedArchive
         | pb::ParseWarningCode::ObfuscatedResource
+        | pb::ParseWarningCode::ResourceTooLarge
         | pb::ParseWarningCode::UnusableEntryName => doc::WarningCode::SourcePartIgnored,
         pb::ParseWarningCode::MissingManifestEntry => doc::WarningCode::SourceReferenceUnresolved,
         pb::ParseWarningCode::Metadata => doc::WarningCode::SourceMetadataUnreadable,
@@ -2230,7 +2230,7 @@ mod tests {
 
     #[test]
     fn every_wire_warning_code_has_a_fleet_code() {
-        for code in 1..=7 {
+        for code in 1..=8 {
             let wire = pb::ParseWarningCode::try_from(code).expect("a declared wire code");
             assert_ne!(
                 fleet_warning_code(wire),
@@ -2239,7 +2239,7 @@ mod tests {
             );
         }
         assert!(
-            pb::ParseWarningCode::try_from(8).is_err(),
+            pb::ParseWarningCode::try_from(9).is_err(),
             "a new wire code needs a fleet mapping here"
         );
     }

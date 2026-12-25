@@ -99,6 +99,20 @@ pub struct ParseOptions {
     /// on `Chapter.media_overlay_href`.
     #[prost(bool, optional, tag="10")]
     pub parse_media_overlays: ::core::option::Option<bool>,
+    /// Largest resource, in bytes of its inflated size, that is sent as a
+    /// `resource` event. Zero means no such limit.
+    ///
+    /// A larger one that the include options selected is not inflated. It is
+    /// counted in `ParseStatus.resources_skipped` and named by a
+    /// RESOURCE_TOO_LARGE warning. For a client that would throw a large image
+    /// away: without this its bytes are inflated, charged to
+    /// `max_uncompressed_mib` and sent first.
+    ///
+    /// Chapters are not affected, nor is an image that is itself a spine item.
+    /// Neither is reading the navigation document and the media overlays for
+    /// their events.
+    #[prost(uint64, tag="11")]
+    pub max_resource_bytes: u64,
 }
 /// DublinCoreIdentifier is one `dc:identifier` from the OPF metadata.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -470,8 +484,8 @@ pub struct ParseStatus {
     /// How many `resource` events were emitted.
     #[prost(uint32, tag="2")]
     pub resources_emitted: u32,
-    /// How many manifest resources were skipped, whether by the include options
-    /// or because the archive did not contain them.
+    /// How many manifest resources were skipped, whether by the include options,
+    /// by `max_resource_bytes` or because the archive did not contain them.
     #[prost(uint32, tag="3")]
     pub resources_skipped: u32,
     /// Total bytes inflated during this call, across chapters and resources.
@@ -703,6 +717,10 @@ pub enum ParseWarningCode {
     /// memory, `href` names the first overlay that was left out, with every one
     /// after it.
     IncompleteStructure = 7,
+    /// A manifest resource was not emitted because it is larger than
+    /// `ParseOptions.max_resource_bytes`. `href` names it, and `message` says
+    /// how large the archive declares it.
+    ResourceTooLarge = 8,
 }
 impl ParseWarningCode {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -719,6 +737,7 @@ impl ParseWarningCode {
             Self::ObfuscatedResource => "PARSE_WARNING_CODE_OBFUSCATED_RESOURCE",
             Self::UnusableEntryName => "PARSE_WARNING_CODE_UNUSABLE_ENTRY_NAME",
             Self::IncompleteStructure => "PARSE_WARNING_CODE_INCOMPLETE_STRUCTURE",
+            Self::ResourceTooLarge => "PARSE_WARNING_CODE_RESOURCE_TOO_LARGE",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -732,6 +751,7 @@ impl ParseWarningCode {
             "PARSE_WARNING_CODE_OBFUSCATED_RESOURCE" => Some(Self::ObfuscatedResource),
             "PARSE_WARNING_CODE_UNUSABLE_ENTRY_NAME" => Some(Self::UnusableEntryName),
             "PARSE_WARNING_CODE_INCOMPLETE_STRUCTURE" => Some(Self::IncompleteStructure),
+            "PARSE_WARNING_CODE_RESOURCE_TOO_LARGE" => Some(Self::ResourceTooLarge),
             _ => None,
         }
     }

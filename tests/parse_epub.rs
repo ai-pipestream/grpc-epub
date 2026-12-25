@@ -246,6 +246,121 @@ async fn include_images_false_drops_the_image_but_keeps_the_chapters() {
     assert_eq!(common::info(&events).cover_href, common::COVER);
 }
 
+/// A resource over the size the caller can use is named, not inflated.
+#[tokio::test]
+async fn a_resource_over_the_callers_size_is_skipped_unread() {
+    const LIMIT: usize = 1 << 20;
+    let harness = common::start().await;
+    let archive = common::shell()
+        .add(
+            common::OPF_PATH,
+            common::opf_xml(
+                &[("ch1", "text/chap1.xhtml")],
+                &[
+                    ("small", "images/small.png", "image/png", ""),
+                    ("fits", "images/fits.png", "image/png", ""),
+                    ("over", "images/over.png", "image/png", ""),
+                    ("scan", "images/scan.png", "image/png", ""),
+                    ("css", "scan.css", "text/css", ""),
+                ],
+            ),
+        )
+        // A chapter is sent whatever its size.
+        .add_stored(common::CHAP1, vec![b'c'; 2 * LIMIT])
+        .add_stored("OEBPS/images/small.png", vec![1; 10 * 1024])
+        .add_stored("OEBPS/images/fits.png", vec![2; LIMIT])
+        .add_stored("OEBPS/images/over.png", vec![3; LIMIT + 1])
+        .add_stored("OEBPS/images/scan.png", vec![4; 2 * LIMIT])
+        .add_stored("OEBPS/scan.css", vec![5; 2 * LIMIT])
+        .build();
+    let parse = |max_resource_bytes: usize| {
+        harness.parse(
+            &archive,
+            pb::ParseOptions {
+                max_resource_bytes: max_resource_bytes as u64,
+                ..Default::default()
+            },
+        )
+    };
+    let whole = parse(0).await.expect("no limit");
+    assert_eq!(common::resources(&whole).len(), 4);
+
+    let events = parse(LIMIT).await.expect("the book parses");
+    let hrefs: Vec<&str> = common::resources(&events)
+        .iter()
+        .map(|resource| resource.href.as_str())
+        .collect();
+    assert_eq!(hrefs, ["OEBPS/images/small.png", "OEBPS/images/fits.png"]);
+    assert_eq!(common::chapters(&events)[0].content.len(), 2 * LIMIT);
+
+    let status = common::status(&events);
+    // The style sheet was not asked for, which is what is said about it.
+    assert_eq!(status.resources_skipped, 3);
+    let too_large: Vec<(&str, bool)> = status
+        .warnings
+        .iter()
+        .filter(|warning| warning.code() == pb::ParseWarningCode::ResourceTooLarge)
+        .map(|warning| (warning.href.as_str(), warning.message.contains("1048576")))
+        .collect();
+    assert_eq!(
+        too_large,
+        [
+            ("OEBPS/images/over.png", true),
+            ("OEBPS/images/scan.png", true)
+        ]
+    );
+    let spared = common::status(&whole).uncompressed_bytes - status.uncompressed_bytes;
+    assert_eq!(spared, 3 * LIMIT as u64 + 1, "neither was inflated");
+}
+
+/// The size limit is about what is sent. What the server reads for its own
+/// events is still read.
+#[tokio::test]
+async fn the_navigation_is_read_whatever_the_callers_size() {
+    let harness = common::start().await;
+    let options = pb::ParseOptions {
+        max_resource_bytes: 1,
+        ..Default::default()
+    };
+    let events = harness
+        .parse(&common::with_nav(), options)
+        .await
+        .expect("the book parses");
+    assert!(common::navigation(&events).is_some());
+    assert!(common::resources(&events).is_empty());
+    assert_eq!(common::chapters(&events).len(), 2);
+    assert_eq!(common::status(&events).resources_skipped, 2);
+}
+
+/// An entry that declares a small size and inflates to a large one is not
+/// inflated in full for a caller with a limit either: it ends the call.
+#[tokio::test]
+async fn an_entry_that_lies_about_its_size_does_not_pass_the_callers() {
+    let harness = common::start().await;
+    let mut archive = common::shell()
+        .add(
+            common::OPF_PATH,
+            common::opf_xml(
+                &[("ch1", "text/chap1.xhtml")],
+                &[("liar", "images/liar.png", "image/png", "")],
+            ),
+        )
+        .add(common::CHAP1, common::chapter_xhtml("One", "One."))
+        .add("OEBPS/images/liar.png", vec![1; 3 << 20])
+        .build();
+    common::patch_declared_size(&mut archive, "OEBPS/images/liar.png", 1024);
+    let options = pb::ParseOptions {
+        max_resource_bytes: 1 << 20,
+        ..Default::default()
+    };
+    let status = harness
+        .parse(&archive, options)
+        .await
+        .expect_err("the shape of a bomb");
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status:?}");
+    assert!(harness.metrics.snapshot().bytes_inflated < 1 << 20);
+}
+
 /// Where the caller splits the upload must be invisible in the output.
 #[tokio::test]
 async fn chunk_boundaries_do_not_change_the_events() {
