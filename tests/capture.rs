@@ -310,6 +310,52 @@ async fn cues_name_the_paths_of_the_chapters_and_resources() {
     }
 }
 
+/// Two hrefs may reach one entry: `%20` as the producer wrote it, and `%2520`
+/// as the specification wants that name spelled. The entry is still inflated
+/// once, and each overlay's cues are resolved against its own path.
+#[tokio::test]
+async fn an_overlay_reached_by_two_paths_is_inflated_once() {
+    let manifest = "\
+        <item id=\"c1\" href=\"text/chap1.xhtml\" media-type=\"application/xhtml+xml\" media-overlay=\"o1\"/>\
+        <item id=\"c2\" href=\"text/chap2.xhtml\" media-type=\"application/xhtml+xml\" media-overlay=\"o2\"/>\
+        <item id=\"o1\" href=\"a%201/o.smil\" media-type=\"application/smil+xml\"/>\
+        <item id=\"o2\" href=\"a%25201/o.smil\" media-type=\"application/smil+xml\"/>";
+    let book = common::shell()
+        .add(
+            common::OPF_PATH,
+            common::package(manifest, "<itemref idref=\"c1\"/><itemref idref=\"c2\"/>"),
+        )
+        .add(common::CHAP1, common::chapter_xhtml("One", "Text"))
+        .add(common::CHAP2, common::chapter_xhtml("Two", "Text"))
+        .add(
+            "OEBPS/a%201/o.smil",
+            "<smil><body><par><text src=\"t.xhtml\"/></par></body></smil>",
+        )
+        .build();
+    let options = pb::ParseOptions {
+        parse_media_overlays: Some(true),
+        ..Default::default()
+    };
+    let harness = common::start().await;
+    let events = harness.parse(&book, options).await.expect("it parses");
+    let paths: Vec<_> = common::overlays(&events)
+        .iter()
+        .map(|overlay| (&overlay.source_href[..], &overlay.cues[0].text_href[..]))
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            ("OEBPS/a 1/o.smil", "OEBPS/a 1/t.xhtml"),
+            ("OEBPS/a%201/o.smil", "OEBPS/a%201/t.xhtml"),
+        ]
+    );
+    let without = harness.parse_ok(&book).await;
+    assert_eq!(
+        common::status(&events).entries_read,
+        common::status(&without).entries_read + 1
+    );
+}
+
 #[tokio::test]
 async fn an_epub_2_book_falls_back_to_its_ncx() {
     let harness = common::start().await;

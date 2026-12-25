@@ -43,12 +43,13 @@ pub(super) fn links(
 /// Send the cues of every narrated item, reading each overlay once.
 ///
 /// `read` gets an overlay's archive entry and its path as the manifest has it,
-/// which is not always the entry's name, and reports what is wrong with it.
+/// which is not always the entry's name, and whether it will be asked for the
+/// same entry under another path. It reports what is wrong with the overlay.
 /// Overlays past [`MAX_CUE_BYTES`] are left out with a warning.
 pub(super) fn emit(
     links: &[(usize, usize)],
     resolved: &[Resolved<'_>],
-    mut read: impl FnMut(usize, &str, &mut Warnings) -> Result<Overlay, Abort>,
+    mut read: impl FnMut(usize, &str, bool, &mut Warnings) -> Result<Overlay, Abort>,
     warnings: &mut Warnings,
     sink: &Sink,
 ) -> Result<(), Abort> {
@@ -61,6 +62,13 @@ pub(super) fn emit(
         .map(|(at, (_, overlay))| (resolved[*overlay].path.as_str(), at))
         .collect();
     let mut held: HashMap<&str, Overlay> = HashMap::new();
+    // How many paths of each entry are still to be read.
+    let mut unread: HashMap<usize, usize> = HashMap::new();
+    for at in last_use.values() {
+        if let Some(entry) = resolved[links[*at].1].entry {
+            *unread.entry(entry).or_default() += 1;
+        }
+    }
     let mut room = MAX_CUE_BYTES;
     for (at, (position, overlay)) in links.iter().enumerate() {
         let Some(entry) = resolved[*overlay].entry else {
@@ -69,7 +77,11 @@ pub(super) fn emit(
         let path = resolved[*overlay].path.as_str();
         let parsed = match held.remove(path) {
             Some(parsed) => parsed,
-            None => read(entry, path, warnings)?,
+            None => {
+                let left = unread.entry(entry).or_default();
+                *left -= 1;
+                read(entry, path, *left > 0, warnings)?
+            }
         };
         if !parsed.is_empty() {
             let chapter = &resolved[*position].path;

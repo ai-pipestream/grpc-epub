@@ -837,7 +837,7 @@ fn parse(upload: &Upload, limits: &Effective, metrics: &Metrics, sink: &Sink) ->
         overlays::emit(
             &overlays,
             &resolved,
-            |entry, path, warnings| {
+            |entry, path, again, warnings| {
                 if !small_enough(&entries[entry], path, warnings) {
                     return Ok(smil::Overlay::default());
                 }
@@ -851,7 +851,7 @@ fn parse(upload: &Upload, limits: &Effective, metrics: &Metrics, sink: &Sink) ->
                     sink,
                 )?;
                 let parsed = smil::parse_overlay(&bytes, path);
-                if will_emit.contains(&entry) {
+                if again || will_emit.contains(&entry) {
                     preread.keep(entry, bytes);
                 }
                 overlays::report(&parsed, path, warnings);
@@ -860,6 +860,8 @@ fn parse(upload: &Upload, limits: &Effective, metrics: &Metrics, sink: &Sink) ->
             &mut warnings,
             sink,
         )?;
+        // The cap may have ended the pass before an entry's last reading.
+        preread.entries.retain(|entry, _| will_emit.contains(entry));
     }
     let overlay_href = |position: usize| -> String {
         // In manifest order, one for each owner at most.

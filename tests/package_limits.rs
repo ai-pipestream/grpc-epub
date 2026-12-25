@@ -265,8 +265,12 @@ fn the_cues_of_a_book_take_only_so_much_memory() {
         long_paths,
         "<par><text src=\"a\"/></par>".repeat(19_999),
     ] {
+        // The last owner names the same file by another path, which the pass
+        // never gets to. Debug builds assert that nothing is still held.
         let manifest = owners.clone()
-            + "<item id=\"ov\" href=\"ov.smil\" media-type=\"application/smil+xml\"/>";
+            + "<item id=\"ov\" href=\"o%20v.smil\" media-type=\"application/smil+xml\"/>\
+               <item id=\"ov2\" href=\"o%2520v.smil\" media-type=\"application/smil+xml\"/>\
+               <item id=\"o\" href=\"text/chap1.xhtml\" media-type=\"image/png\" media-overlay=\"ov2\"/>";
         let opf = common::package(
             &format!(
                 "<item id=\"c\" href=\"text/chap1.xhtml\" media-type=\"application/xhtml+xml\"/>{manifest}"
@@ -276,7 +280,10 @@ fn the_cues_of_a_book_take_only_so_much_memory() {
         let archive = common::shell()
             .add_stored(common::OPF_PATH, opf)
             .add(common::CHAP1, common::chapter_xhtml("One", "Text"))
-            .add_stored("OEBPS/ov.smil", format!("<smil><body>{cues}</body></smil>"))
+            .add_stored(
+                "OEBPS/o%20v.smil",
+                format!("<smil><body>{cues}</body></smil>"),
+            )
             .build();
         // Room for every event, so none of them has to wait.
         let (tx, mut rx) = tokio::sync::mpsc::channel(OWNERS + 10);
@@ -307,8 +314,8 @@ fn the_cues_of_a_book_take_only_so_much_memory() {
             .filter(|warning| warning.code() == pb::ParseWarningCode::IncompleteStructure)
             .collect();
         assert_eq!(left_out.len(), 1, "{left_out:?}");
-        assert_eq!(left_out[0].href, "OEBPS/ov.smil");
-        let count = format!("last {} media overlays", OWNERS - sent);
+        assert_eq!(left_out[0].href, "OEBPS/o v.smil");
+        let count = format!("last {} media overlays", OWNERS + 1 - sent);
         assert!(left_out[0].message.contains(&count), "{left_out:?}");
     }
 }
