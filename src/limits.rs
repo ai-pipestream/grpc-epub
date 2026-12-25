@@ -248,6 +248,10 @@ impl Limits {
             emit_document: options.emit_document,
             parse_navigation: options.parse_navigation.unwrap_or(true),
             parse_media_overlays: options.parse_media_overlays.unwrap_or(false),
+            max_resource_bytes: match options.max_resource_bytes {
+                0 => u64::MAX,
+                n => n,
+            },
         }
     }
 
@@ -314,6 +318,8 @@ pub struct Effective {
     /// Off unless asked for: overlays are one file per chapter and none of
     /// them is inflated otherwise.
     pub parse_media_overlays: bool,
+    /// Largest inflated size of a resource that is emitted.
+    pub max_resource_bytes: u64,
 }
 
 impl Effective {

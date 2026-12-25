@@ -34,6 +34,7 @@ Options:
 - `max_uncompressed_mib`: zip bomb cap
 - `max_entries`
 - `include_images` (default true)
+- `max_resource_bytes`: skip a resource the client would throw away
 
 Events:
 

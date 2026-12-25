@@ -768,6 +768,21 @@ fn parse(
             );
             continue;
         }
+        // What the archive declares is enough to go by: an entry that inflates
+        // past it ends the call.
+        let size = entries[entry].declared_size;
+        if size > limits.max_resource_bytes {
+            skipped += 1;
+            warnings.push(
+                pb::ParseWarningCode::ResourceTooLarge,
+                &target.path,
+                format!(
+                    "it is {size} bytes, and the call asked for none over {}",
+                    limits.max_resource_bytes
+                ),
+            );
+            continue;
+        }
         pending.push((entry, position));
     }
     // Archive order, which is what makes a resource arrive when its entry is

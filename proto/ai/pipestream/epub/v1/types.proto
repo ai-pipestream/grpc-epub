@@ -114,6 +114,20 @@ message ParseOptions {
   // wanted the text. Which chapters *have* an overlay is reported either way,
   // on `Chapter.media_overlay_href`.
   optional bool parse_media_overlays = 10;
+
+  // Largest resource, in bytes of its inflated size, that is sent as a
+  // `resource` event. Zero means no such limit.
+  //
+  // A larger one that the include options selected is not inflated. It is
+  // counted in `ParseStatus.resources_skipped` and named by a
+  // RESOURCE_TOO_LARGE warning. For a client that would throw a large image
+  // away: without this its bytes are inflated, charged to
+  // `max_uncompressed_mib` and sent first.
+  //
+  // Chapters are not affected, nor is an image that is itself a spine item.
+  // Neither is reading the navigation document and the media overlays for
+  // their events.
+  uint64 max_resource_bytes = 11;
 }
 
 // ResourceKind classifies a manifest entry that is not a spine chapter.
@@ -558,6 +572,11 @@ enum ParseWarningCode {
   // memory, `href` names the first overlay that was left out, with every one
   // after it.
   PARSE_WARNING_CODE_INCOMPLETE_STRUCTURE = 7;
+
+  // A manifest resource was not emitted because it is larger than
+  // `ParseOptions.max_resource_bytes`. `href` names it, and `message` says
+  // how large the archive declares it.
+  PARSE_WARNING_CODE_RESOURCE_TOO_LARGE = 8;
 }
 
 // ParseWarning is one non-fatal observation, carried on ParseStatus.
@@ -585,8 +604,8 @@ message ParseStatus {
   // How many `resource` events were emitted.
   uint32 resources_emitted = 2;
 
-  // How many manifest resources were skipped, whether by the include options
-  // or because the archive did not contain them.
+  // How many manifest resources were skipped, whether by the include options,
+  // by `max_resource_bytes` or because the archive did not contain them.
   uint32 resources_skipped = 3;
 
   // Total bytes inflated during this call, across chapters and resources.
