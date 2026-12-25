@@ -837,8 +837,7 @@ fn parse(upload: &Upload, limits: &Effective, metrics: &Metrics, sink: &Sink) ->
         overlays::emit(
             &overlays,
             &resolved,
-            |entry, warnings| {
-                let path = &entries[entry].name;
+            |entry, path, warnings| {
                 if !small_enough(&entries[entry], path, warnings) {
                     return Ok(smil::Overlay::default());
                 }

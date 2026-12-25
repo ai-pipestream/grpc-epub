@@ -42,38 +42,41 @@ pub(super) fn links(
 
 /// Send the cues of every narrated item, reading each overlay once.
 ///
-/// `read` gets the archive entry of an overlay and reports what is wrong with
-/// it. Overlays past [`MAX_CUE_BYTES`] are left out with a warning.
+/// `read` gets an overlay's archive entry and its path as the manifest has it,
+/// which is not always the entry's name, and reports what is wrong with it.
+/// Overlays past [`MAX_CUE_BYTES`] are left out with a warning.
 pub(super) fn emit(
     links: &[(usize, usize)],
     resolved: &[Resolved<'_>],
-    mut read: impl FnMut(usize, &mut Warnings) -> Result<Overlay, Abort>,
+    mut read: impl FnMut(usize, &str, &mut Warnings) -> Result<Overlay, Abort>,
     warnings: &mut Warnings,
     sink: &Sink,
 ) -> Result<(), Abort> {
     // An overlay is held from its first chapter to its last. What is held has
     // been sent, so the cap bounds it too.
-    let last_use: HashMap<usize, usize> = links
+    // The key is its path, which its cues are resolved against.
+    let last_use: HashMap<&str, usize> = links
         .iter()
         .enumerate()
-        .filter_map(|(at, (_, overlay))| resolved[*overlay].entry.map(|entry| (entry, at)))
+        .map(|(at, (_, overlay))| (resolved[*overlay].path.as_str(), at))
         .collect();
-    let mut held: HashMap<usize, Overlay> = HashMap::new();
+    let mut held: HashMap<&str, Overlay> = HashMap::new();
     let mut room = MAX_CUE_BYTES;
     for (at, (position, overlay)) in links.iter().enumerate() {
         let Some(entry) = resolved[*overlay].entry else {
             continue;
         };
-        let parsed = match held.remove(&entry) {
+        let path = resolved[*overlay].path.as_str();
+        let parsed = match held.remove(path) {
             Some(parsed) => parsed,
-            None => read(entry, warnings)?,
+            None => read(entry, path, warnings)?,
         };
         if !parsed.is_empty() {
             let chapter = &resolved[*position].path;
             let Some(left) = room.checked_sub(size(&parsed, chapter)) else {
                 warnings.push(
                     pb::ParseWarningCode::IncompleteStructure,
-                    &resolved[*overlay].path,
+                    path,
                     format!(
                         "the cues of this book take more than {MAX_CUE_BYTES} bytes, so its \
                          last {} media overlays, from this one on, were left out",
@@ -85,8 +88,8 @@ pub(super) fn emit(
             room = left;
             sink.emit(event(&parsed, chapter))?;
         }
-        if last_use[&entry] > at {
-            held.insert(entry, parsed);
+        if last_use[path] > at {
+            held.insert(path, parsed);
         }
     }
     Ok(())
