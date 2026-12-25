@@ -492,7 +492,7 @@ impl DocumentFold {
             ..doc::GroupItem::default()
         });
         self.link_child(BODY_REF, &self_ref);
-        // A spine item that is itself an image, with no XHTML fallback (a
+        // A spine item that is itself an image, with no markup fallback (a
         // comic page), has no markup for the HTML collector to fill the group
         // with. The image is the chapter, so its picture goes in the group,
         // pointing at the bytes on this same `chapter` event.

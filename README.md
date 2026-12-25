@@ -156,8 +156,8 @@ What it contains is the skeleton of the book:
 
 The chapter groups have no children, on purpose: chapter XHTML is not parsed
 here, and the groups exist so the HTML collector's items can merge into them
-downstream. The exception is a spine item that is itself an image with no XHTML
-or HTML fallback, a comic page: its group holds its picture. Non-image resources
+downstream. The exception is a spine item that is itself an image with no markup
+fallback, a comic page: its group holds its picture. Non-image resources
 (stylesheets, fonts, media, the nav document) are not projected at all; the
 Document schema has no item kind for them, and they are already on the typed
 stream in full.

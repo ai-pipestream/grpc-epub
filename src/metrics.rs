@@ -48,7 +48,7 @@ pub struct Metrics {
     slot_waits: AtomicU64,
     /// Microseconds calls waited for a parse slot, also those that gave up.
     slot_wait_micros: AtomicU64,
-    /// Microseconds from the start of a parse to its `info` event, over all
+    /// Microseconds from getting a parse slot to the `info` event, over all
     /// `infos_emitted`.
     time_to_info_micros: AtomicU64,
     /// Microseconds parses took, with the time they waited for a client that
@@ -89,7 +89,7 @@ pub struct Snapshot {
     pub slot_waits: u64,
     /// Milliseconds calls waited for a parse slot, also those that gave up.
     pub slot_wait_ms_total: u64,
-    /// Milliseconds from the start of a parse to its `info` event, over all
+    /// Milliseconds from getting a parse slot to the `info` event, over all
     /// `infos_emitted`.
     pub time_to_info_ms_total: u64,
     /// Milliseconds parses took, with the time they waited for a client that
@@ -317,7 +317,7 @@ impl Snapshot {
             ),
             counter(
                 "time_to_info_ms_total",
-                "Milliseconds from the start of a parse to its info event, over all infos_emitted.",
+                "Milliseconds from getting a parse slot to the info event, over all infos_emitted.",
                 self.time_to_info_ms_total,
             ),
             counter(

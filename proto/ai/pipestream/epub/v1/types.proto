@@ -127,9 +127,9 @@ message ParseOptions {
   // first.
   //
   // Chapters are not affected, nor is an image that is a spine item and its own
-  // chapter. One that is read through an XHTML or HTML fallback, see
-  // `Chapter.primary_href`, is a resource like any other. Neither is reading the navigation document and the media overlays for
-  // their events.
+  // chapter. One that is read through a markup fallback, see
+  // `Chapter.primary_href`, is a resource like any other. Neither is reading
+  // the navigation document and the media overlays for their events.
   uint64 max_resource_bytes = 11;
 }
 
@@ -391,8 +391,9 @@ message Chapter {
   // chapter is that item's manifest fallback instead. Empty when the chapter
   // is the spine item itself, which is the normal case.
   //
-  // A spine item that is not XHTML or HTML (an image page of a comic or
-  // fixed-layout book, a DTBook file) is replaced by the first XHTML or HTML
+  // Markup here is `application/xhtml+xml`, `text/html` or the older
+  // `text/x-oeb1-document`. A spine item that is not markup (an image page of a
+  // comic or fixed-layout book, a DTBook file) is replaced by the first markup
   // item in its `fallback` chain that the archive holds, because that is what
   // the HTML collector reads. `href`, `media_type`, `content` and `properties`
   // then describe the fallback, `idref` still names the spine item, and the

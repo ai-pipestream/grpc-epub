@@ -111,9 +111,9 @@ pub struct ParseOptions {
     /// first.
     ///
     /// Chapters are not affected, nor is an image that is a spine item and its own
-    /// chapter. One that is read through an XHTML or HTML fallback, see
-    /// `Chapter.primary_href`, is a resource like any other. Neither is reading the navigation document and the media overlays for
-    /// their events.
+    /// chapter. One that is read through a markup fallback, see
+    /// `Chapter.primary_href`, is a resource like any other. Neither is reading
+    /// the navigation document and the media overlays for their events.
     #[prost(uint64, tag="11")]
     pub max_resource_bytes: u64,
 }
@@ -323,8 +323,9 @@ pub struct Chapter {
     /// chapter is that item's manifest fallback instead. Empty when the chapter
     /// is the spine item itself, which is the normal case.
     ///
-    /// A spine item that is not XHTML or HTML (an image page of a comic or
-    /// fixed-layout book, a DTBook file) is replaced by the first XHTML or HTML
+    /// Markup here is `application/xhtml+xml`, `text/html` or the older
+    /// `text/x-oeb1-document`. A spine item that is not markup (an image page of a
+    /// comic or fixed-layout book, a DTBook file) is replaced by the first markup
     /// item in its `fallback` chain that the archive holds, because that is what
     /// the HTML collector reads. `href`, `media_type`, `content` and `properties`
     /// then describe the fallback, `idref` still names the spine item, and the
@@ -824,7 +825,7 @@ pub mod parse_epub_response {
         /// it holds no bytes. Chapter XHTML is deliberately not parsed
         /// here, so the chapter groups arrive empty and the HTML collector's items
         /// merge into them downstream. The exception is a spine item that is
-        /// itself an image, with no XHTML or HTML fallback: its group holds its picture.
+        /// itself an image, with no markup fallback: its group holds its picture.
         #[prost(message, tag="5")]
         Document(super::super::super::document::v1::Document),
         /// The book's own table of contents, parsed from its navigation document
