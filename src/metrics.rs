@@ -398,6 +398,39 @@ mod tests {
         assert!(line.contains("parses_failed=0"), "{line}");
         assert!(line.contains("parses_abandoned=0"), "{line}");
     }
+
+    /// Every counter gets a value of its own, so that two that were mixed up
+    /// would show.
+    #[test]
+    fn every_counter_reports_its_own_value() {
+        let metrics = Metrics::new();
+        let times = |count: u64, call: &dyn Fn()| (0..count).for_each(|_| call());
+        times(1, &|| metrics.parse_started());
+        times(2, &|| metrics.parse_succeeded());
+        times(3, &|| metrics.parse_failed());
+        times(4, &|| metrics.parse_abandoned());
+        times(5, &|| metrics.consumer_stalled());
+        times(6, &|| metrics.info_emitted(Duration::from_millis(100)));
+        times(7, &|| metrics.chapter_emitted());
+        times(8, &|| metrics.resource_emitted());
+        metrics.uploaded(9);
+        metrics.inflated(10);
+        times(11, &|| metrics.upload_rejected());
+        times(12, &|| metrics.upload_timed_out());
+        times(13, &|| drop(metrics.slot_wait()));
+        metrics.slot_wait_micros.store(14_000, Ordering::Relaxed);
+        metrics.parse_ended(Duration::from_millis(16));
+
+        assert_eq!(
+            metrics.snapshot().to_string(),
+            "grpc-epub metrics parses_started=1 parses_succeeded=2 parses_failed=3 \
+             parses_abandoned=4 consumer_stalls=5 infos_emitted=6 chapters_emitted=7 \
+             resources_emitted=8 bytes_uploaded=9 bytes_inflated=10 \
+             uploads_rejected_budget=11 uploads_timed_out=12 slot_waits=13 \
+             slot_wait_ms_total=14 time_to_info_ms_total=600 parse_ms_total=16"
+        );
+    }
+
     #[test]
     fn a_wait_for_a_slot_is_timed_until_it_ends() {
         let metrics = Metrics::new();

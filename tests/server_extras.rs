@@ -10,11 +10,12 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use grpc_epub::proto::v1::epub_parse_service_client::EpubParseServiceClient;
 use grpc_epub::proto::v1::epub_parse_service_server::EpubParseServiceServer;
 use grpc_epub::service::EpubGrpc;
-use grpc_epub::{Limits, proto};
+use grpc_epub::{Limits, proto, proto::v1 as pb};
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::{Channel, Endpoint};
@@ -124,6 +125,7 @@ async fn reflection_lists_the_parse_service() {
 struct Binary {
     child: Child,
     metrics: SocketAddr,
+    grpc: SocketAddr,
 }
 
 impl Drop for Binary {
@@ -154,9 +156,20 @@ fn start_binary() -> Binary {
             break addr.parse().expect("an address");
         }
     };
+    let grpc = loop {
+        let line = lines.next().expect("the address is said").expect("a line");
+        if let Some(rest) = line.strip_prefix("grpc-epub listening on ") {
+            let addr = rest.split(' ').next().expect("the address");
+            break addr.parse().expect("an address");
+        }
+    };
     // Whatever else it says is read, so that it never waits for a reader.
     std::thread::spawn(move || lines.for_each(drop));
-    Binary { child, metrics }
+    Binary {
+        child,
+        metrics,
+        grpc,
+    }
 }
 
 /// Send `request` in the pieces given, and return the whole answer.
@@ -202,6 +215,39 @@ fn every_counter_is_served_once() {
     }
 }
 
+/// The address said is the one bound, so a client can use it at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scrape_carries_what_the_calls_counted() {
+    let server = tokio::task::block_in_place(start_binary);
+    let mut client = EpubParseServiceClient::new(channel(server.grpc).await);
+    let upload = b"no archive".to_vec();
+    for calls in 1..=2 {
+        let frames = [
+            pb::parse_epub_request::Frame::Options(pb::ParseOptions::default()),
+            pb::parse_epub_request::Frame::Chunk(upload.clone()),
+        ]
+        .map(|frame| pb::ParseEpubRequest { frame: Some(frame) });
+        let refused = match client.parse_epub(tokio_stream::iter(frames)).await {
+            Ok(answer) => answer.into_inner().message().await.map(|_| ()),
+            Err(status) => Err(status),
+        };
+        refused.expect_err("this is no book");
+
+        let answer = tokio::task::block_in_place(|| {
+            http(server.metrics, &[b"GET /metrics HTTP/1.1\r\n\r\n"])
+        });
+        let bytes = calls * upload.len();
+        for sample in [
+            format!("\ngrpc_epub_parses_started_total {calls}\n"),
+            format!("\ngrpc_epub_parses_failed_total {calls}\n"),
+            format!("\ngrpc_epub_bytes_uploaded_total {bytes}\n"),
+            "\ngrpc_epub_parses_succeeded_total 0\n".to_owned(),
+        ] {
+            assert!(answer.contains(&sample), "{sample:?} in {answer}");
+        }
+    }
+}
+
 #[test]
 fn a_connection_that_asks_nothing_does_not_keep_the_counters_from_others() {
     let server = start_binary();
@@ -223,9 +269,28 @@ fn a_metrics_address_that_cannot_be_used_stops_the_server() {
     let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let in_use = taken.local_addr().expect("an address").to_string();
     for addr in ["9090", &in_use] {
-        let output = binary(addr).output().expect("run the server");
-        assert!(!output.status.success(), "{addr}");
-        let said = String::from_utf8_lossy(&output.stderr);
+        let mut child = binary(addr).spawn().expect("run the server");
+        // A server that starts after all would run for ever.
+        let end = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("the server's state") {
+                break status;
+            }
+            if Instant::now() > end {
+                child.kill().expect("stop the server");
+                child.wait().expect("the server ends");
+                panic!("the server runs with its metrics at {addr}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(!status.success(), "{addr}");
+        let mut said = String::new();
+        child
+            .stderr
+            .take()
+            .expect("stderr")
+            .read_to_string(&mut said)
+            .expect("what it said");
         assert!(said.contains("GRPC_EPUB_METRICS_ADDR"), "{addr}: {said}");
     }
 }

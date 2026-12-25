@@ -171,7 +171,9 @@ follows is fixed by the EPUB version, which is `epub.version`, not by an
 **Image bytes.** A Document is one gRPC message and clients commonly cap
 receives at 4 MiB, so `ImageRef.uri` is a pointer, `epub:` plus the resolved
 archive path, naming the `resource` event on this same stream that carries the
-bytes (or, for an image spine item, the `chapter` event). Not a data URI, not
+bytes (or, for an image spine item, the `chapter` event). An image left out for
+`max_resource_bytes` keeps its picture and its pointer, but no event carries its
+bytes. Not a data URI, not
 even for the cover. `ImageRef.size` is left unset because nothing here decodes
 an image; a `Size` of 0x0 would be a claim rather than a gap.
 

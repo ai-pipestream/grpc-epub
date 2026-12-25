@@ -61,8 +61,6 @@ use crate::upload::Upload;
 /// and the tests both start from here, so that neither can leave that out.
 pub fn server(window: u32) -> Server<Stack<InterceptorLayer<NoteArrival>, Identity>> {
     Server::builder()
-        .tcp_nodelay(true)
-        .tcp_keepalive(Some(Duration::from_secs(60)))
         .http2_keepalive_interval(Some(Duration::from_secs(30)))
         .http2_keepalive_timeout(Some(Duration::from_secs(10)))
         .initial_stream_window_size(window)
