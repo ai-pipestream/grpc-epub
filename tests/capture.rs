@@ -254,6 +254,62 @@ async fn an_overlay_read_for_its_cues_is_inflated_once_and_not_held() {
     );
 }
 
+/// Every chapter gets its own overlay, in the order of the manifest, and all
+/// paths are the manifest's. This book spells a space `%20` in the names of
+/// its files as well, so its entries have other names than its hrefs mean.
+#[tokio::test]
+async fn cues_name_the_paths_of_the_chapters_and_resources() {
+    let item = |at: usize| {
+        format!(
+            "<item id=\"c{at}\" href=\"Part%201/ch%20{at}.xhtml\" \
+             media-type=\"application/xhtml+xml\" media-overlay=\"o{at}\"/>\
+             <item id=\"o{at}\" href=\"Part%201/ch%20{at}.smil\" \
+             media-type=\"application/smil+xml\"/>"
+        )
+    };
+    let mut book = common::shell().add(
+        common::OPF_PATH,
+        common::package(
+            &(item(1) + &item(2)),
+            "<itemref idref=\"c1\"/><itemref idref=\"c2\"/>",
+        ),
+    );
+    for at in [1, 2] {
+        book = book
+            .add(
+                &format!("OEBPS/Part%201/ch%20{at}.xhtml"),
+                common::chapter_xhtml("One", "Text"),
+            )
+            .add(
+                &format!("OEBPS/Part%201/ch%20{at}.smil"),
+                format!(
+                    "<smil><body><par><text src=\"ch%20{at}.xhtml#s\"/>\
+                     <audio src=\"ch%20{at}.mp3\"/></par></body></smil>"
+                ),
+            );
+    }
+    let options = pb::ParseOptions {
+        parse_media_overlays: Some(true),
+        ..Default::default()
+    };
+    let harness = common::start().await;
+    let events = harness
+        .parse(&book.build(), options)
+        .await
+        .expect("it parses");
+    let (chapters, overlays) = (common::chapters(&events), common::overlays(&events));
+    assert_eq!((chapters.len(), overlays.len()), (2, 2));
+    for (at, (chapter, overlay)) in chapters.iter().zip(overlays).enumerate() {
+        let stem = format!("OEBPS/Part 1/ch {}", at + 1);
+        assert_eq!(chapter.href, format!("{stem}.xhtml"));
+        assert_eq!(chapter.media_overlay_href, format!("{stem}.smil"));
+        assert_eq!(overlay.chapter_href, chapter.href);
+        assert_eq!(overlay.source_href, chapter.media_overlay_href);
+        assert_eq!(overlay.cues[0].text_href, format!("{stem}.xhtml#s"));
+        assert_eq!(overlay.cues[0].audio_href, format!("{stem}.mp3"));
+    }
+}
+
 #[tokio::test]
 async fn an_epub_2_book_falls_back_to_its_ncx() {
     let harness = common::start().await;

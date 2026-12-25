@@ -255,7 +255,16 @@ fn the_cues_of_a_book_take_only_so_much_memory() {
         parse_media_overlays: true,
         ..Effective::default()
     };
-    for cues in [one_long, "<par><text src=\"a\"/></par>".repeat(19_999)] {
+    let long_paths = format!(
+        "<par><text src=\"a\"/><audio src=\"{}\"/></par>",
+        "x".repeat(1000)
+    )
+    .repeat(2000);
+    for cues in [
+        one_long,
+        long_paths,
+        "<par><text src=\"a\"/></par>".repeat(19_999),
+    ] {
         let manifest = owners.clone()
             + "<item id=\"ov\" href=\"ov.smil\" media-type=\"application/smil+xml\"/>";
         let opf = common::package(
@@ -284,7 +293,9 @@ fn the_cues_of_a_book_take_only_so_much_memory() {
         let bytes: usize = overlays
             .iter()
             .flat_map(|overlay| &overlay.cues)
-            .map(|cue| size_of_val(cue) + cue.text_href.len() + cue.identifier.len())
+            .map(|cue| {
+                size_of_val(cue) + cue.text_href.len() + cue.audio_href.len() + cue.identifier.len()
+            })
             .sum();
         let status = common::status(&events);
         assert!(sent > 0, "{status:?}");
