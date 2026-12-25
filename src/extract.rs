@@ -49,28 +49,27 @@
 //! same file send its bytes once, under the first of them, and a manifest
 //! item naming a file the spine already sends as a chapter sends nothing.
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
 
-use tokio::sync::mpsc;
 use tonic::Status;
 
 use crate::archive::{self, Budget, EntryInfo, MemoryArchive};
-use crate::document_fold::DocumentFold;
+use crate::encryption::{ENCRYPTION_PATH, obfuscated_entries};
 use crate::href::{self, Target};
 use crate::limits::Effective;
 use crate::metrics::Metrics;
 use crate::opf::{self, ManifestItem, Package};
 use crate::proto::v1 as pb;
+use crate::sink::Abort;
+pub use crate::sink::{Outcome, Sink};
+use crate::upload::Upload;
 use crate::{nav, smil};
+
+mod overlays;
+pub use overlays::MAX_CUE_BYTES;
 
 /// Archive path of the container document, fixed by the EPUB specification.
 const CONTAINER_PATH: &str = "META-INF/container.xml";
-
-/// Archive path of the encryption descriptor, which lists every resource the
-/// book stores encrypted or font-obfuscated. See [`obfuscated_entries`].
-const ENCRYPTION_PATH: &str = "META-INF/encryption.xml";
 
 /// Archive path of the media-type marker.
 const MIMETYPE_PATH: &str = "mimetype";
@@ -99,147 +98,25 @@ const MAX_WARNINGS: usize = 64;
 /// every warning rides in the one trailer message.
 const MAX_QUOTED_CHARS: usize = 120;
 
-/// How the call ended.
-#[derive(Debug)]
-pub enum Outcome {
-    /// A `status` trailer was delivered. The stream ends cleanly.
-    Complete,
-    /// The client hung up. Nothing further can be said to it.
-    Abandoned,
-    /// The client is still there but took nothing for the whole stall
-    /// window, so the book was cut short. The call must end with this
-    /// DEADLINE_EXCEEDED status: a reader that is slow rather than gone
-    /// drains what was buffered and must not then see a clean end.
-    Stalled(Box<Status>),
-    /// The call must end with this gRPC status.
-    Failed(Box<Status>),
-}
-
-/// Internal control flow: the client is gone, has stalled, or the call has
-/// failed.
-enum Abort {
-    /// The client hung up.
-    Gone,
-    /// The client took nothing for the whole stall window.
-    Stalled,
-    /// The call must end with this status.
-    Failed(Box<Status>),
-}
-
-impl From<Status> for Abort {
-    fn from(status: Status) -> Self {
-        Self::Failed(Box::new(status))
-    }
-}
-
-/// The outbound half of a response stream, usable from a blocking thread.
-///
-/// Backpressure lives here. The fast path is a non-blocking `try_send`; only a
-/// consumer that is genuinely behind reaches the waiting path, and that wait
-/// is bounded, because a client that has stopped reading altogether would
-/// otherwise pin a blocking-pool thread forever.
-///
-/// The optional Document fold also lives here, because this is the one place
-/// every outbound event passes through: an event that never reaches the client
-/// must not reach the projection either, and putting the fold anywhere else
-/// would mean remembering to feed it at each `emit` call site.
-pub struct Sink {
-    /// The channel feeding the tonic response stream.
-    tx: mpsc::Sender<Result<pb::ParseEpubResponse, Status>>,
-    /// How long to wait on a full channel before giving the call up.
-    stall: Duration,
-    /// The Document projection, present only when the caller asked for one.
-    ///
-    /// `RefCell` rather than a lock: a parse runs on exactly one blocking
-    /// thread, and the whole emission path holds `&Sink`, so this is interior
-    /// mutability without contention rather than shared state.
-    fold: Option<RefCell<DocumentFold>>,
-}
-
-impl Sink {
-    /// Wrap a response channel, with a Document fold when one was asked for.
-    #[must_use]
-    pub fn new(
-        tx: mpsc::Sender<Result<pb::ParseEpubResponse, Status>>,
-        stall: Duration,
-        fold: Option<DocumentFold>,
-    ) -> Self {
-        Self {
-            tx,
-            stall,
-            fold: fold.map(RefCell::new),
-        }
-    }
-
-    /// Tell the projection what the archive's bytes hash to.
-    ///
-    /// The hash is a fact about the upload rather than about any event, so it
-    /// reaches the fold here rather than riding on one. Called before the
-    /// first event; with no fold it does nothing.
-    pub fn set_source_hash(&self, hash: u64) {
-        if let Some(fold) = self.fold.as_ref() {
-            fold.borrow_mut().set_source_hash(hash);
-        }
-    }
-
-    /// Send one event, folding it into the Document projection on the way.
-    ///
-    /// The trailer is the trigger: when `status` is emitted the fold has seen
-    /// everything, so the `document` event goes out first and `status` stays
-    /// last. With no fold this is exactly [`Sink::send`] and costs nothing.
-    fn emit(&self, event: pb::parse_epub_response::Event) -> Result<(), Abort> {
-        if let Some(fold) = self.fold.as_ref() {
-            let document = {
-                let mut fold = fold.borrow_mut();
-                fold.consume(&event);
-                matches!(event, pb::parse_epub_response::Event::Status(_)).then(|| fold.take())
-            };
-            if let Some(document) = document {
-                self.send(pb::parse_epub_response::Event::Document(document))?;
-            }
-        }
-        self.send(event)
-    }
-
-    /// Put one event on the wire, waiting for the client if the channel is
-    /// full.
-    fn send(&self, event: pb::parse_epub_response::Event) -> Result<(), Abort> {
-        let message = Ok(pb::ParseEpubResponse { event: Some(event) });
-        let message = match self.tx.try_send(message) {
-            Ok(()) => return Ok(()),
-            Err(mpsc::error::TrySendError::Closed(_)) => return Err(Abort::Gone),
-            Err(mpsc::error::TrySendError::Full(message)) => message,
-        };
-        // Inside `spawn_blocking` there is always a runtime handle; be
-        // defensive anyway, because blocking without one panics.
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return Err(Abort::Gone);
-        };
-        match runtime.block_on(self.tx.send_timeout(message, self.stall)) {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::SendTimeoutError::Closed(_)) => Err(Abort::Gone),
-            // A client that has read nothing for the whole stall window may
-            // be slow rather than gone. The thread is freed either way, and
-            // the stall is reported so the call does not end as a success.
-            Err(mpsc::error::SendTimeoutError::Timeout(_)) => Err(Abort::Stalled),
-        }
-    }
-}
-
-/// Unpack `bytes` and stream the book into `sink`.
+/// Unpack `upload` and stream the book into `sink`.
 ///
 /// Synchronous on purpose: inflating is CPU-bound, so the caller runs this on
 /// [`tokio::task::spawn_blocking`] and [`Sink`] bridges back to the async
 /// channel. Everything stays in memory; nothing is written anywhere.
 #[must_use]
-pub fn run(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> Outcome {
-    match parse(bytes, limits, metrics, sink) {
+pub fn run(upload: &Upload, limits: &Effective, metrics: &Metrics, sink: &Sink) -> Outcome {
+    let parsed = parse(upload, limits, metrics, sink).map_err(|abort| match abort {
+        // What is wrong with the book is no answer to a call that is over.
+        Abort::Failed(status) => sink.check().err().unwrap_or(Abort::Failed(status)),
+        abort => abort,
+    });
+    match parsed {
         Ok(()) => Outcome::Complete,
         Err(Abort::Gone) => Outcome::Abandoned,
         Err(Abort::Stalled) => Outcome::Stalled(Box::new(Status::deadline_exceeded(format!(
             "the client took no event for {} ms while the book was being sent, so the parse \
              stopped and the events already delivered are not the whole book",
-            sink.stall.as_millis()
+            sink.stall().as_millis()
         )))),
         Err(Abort::Failed(status)) => Outcome::Failed(status),
     }
@@ -284,6 +161,7 @@ impl Preread {
     ///
     /// Either way the caller owns them, and hands them back with
     /// [`keep`](Self::keep) only if they will be needed again.
+    #[allow(clippy::too_many_arguments)] // Each argument is a distinct concern.
     fn read(
         &mut self,
         archive: &mut MemoryArchive<'_>,
@@ -292,10 +170,14 @@ impl Preread {
         limits: &Effective,
         budget: &mut Budget,
         metrics: &Metrics,
-    ) -> Result<Vec<u8>, Status> {
+        sink: &Sink,
+    ) -> Result<Vec<u8>, Abort> {
+        // A kept overlay is parsed again for every path that leads to it, and
+        // one without cues sends nothing in between.
+        sink.check()?;
         match self.entries.remove(&entry) {
             Some(bytes) => Ok(bytes),
-            None => read_at(archive, &entries[entry], limits, budget, metrics),
+            None => read_at(archive, &entries[entry], limits, budget, metrics, sink),
         }
     }
 
@@ -467,7 +349,7 @@ fn quoted(value: &str) -> String {
 /// means. Some producers write the literal `%20` into both the href and the
 /// entry name, and for those the decoded form matches nothing. Trying the raw
 /// form second costs one hash lookup and reads those books.
-fn lookup(
+pub(crate) fn lookup(
     index: &HashMap<String, usize>,
     decoded: &str,
     raw_base: &str,
@@ -480,63 +362,10 @@ fn lookup(
     index.get(&raw).copied()
 }
 
-/// Read `META-INF/encryption.xml` as policy: the archive entries the book
-/// stores font-obfuscated, or a refusal.
-///
-/// Font obfuscation is not DRM. Retail books, and books built by InDesign or
-/// Calibre, routinely scramble the first kilobyte of each embedded font with
-/// the IDPF or Adobe algorithm, keyed by the book's own identifier, while
-/// every chapter and image stays plain; refusing them refused readable
-/// books. Any other algorithm, a record that names none, or a key wrapped for
-/// some reader's private key is real encryption, and the book is refused as a
-/// format this service does not implement.
-///
-/// Paths are relative to the container root. One that only resolves against
-/// `META-INF/`, a known producer slip, is read that way too, and one that
-/// names nothing in the archive obfuscates nothing.
-///
-/// # Errors
-///
-/// `UNIMPLEMENTED` for anything but font obfuscation, `INVALID_ARGUMENT` when
-/// the descriptor is not readable XML.
-fn obfuscated_entries(
-    descriptor: &[u8],
-    index: &HashMap<String, usize>,
-) -> Result<HashSet<usize>, Status> {
-    let records = opf::parse_encryption(descriptor)
-        .map_err(|e| Status::invalid_argument(format!("{ENCRYPTION_PATH}: {e}")))?;
-    if let Some(drm) = records.iter().find(|record| !record.is_obfuscation()) {
-        let algorithm = if drm.algorithm.is_empty() {
-            "an unnamed algorithm".to_owned()
-        } else {
-            format!("{:?}", drm.algorithm)
-        };
-        return Err(Status::unimplemented(format!(
-            "{ENCRYPTION_PATH} declares encryption with {algorithm}, which is not font \
-             obfuscation; DRM is not supported"
-        )));
-    }
-    Ok(records
-        .iter()
-        .filter_map(|record| {
-            ["", "META-INF"]
-                .into_iter()
-                .find_map(|base| match href::resolve(base, &record.uri) {
-                    Ok(Target::Entry(path)) => lookup(index, &path, base, &record.uri),
-                    _ => None,
-                })
-        })
-        .collect())
-}
-
 /// The whole parse, with every failure as a `?`.
 #[allow(clippy::too_many_lines)] // A pipeline; splitting it would hide the order.
-fn parse(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> Result<(), Abort> {
-    // The whole archive is already in memory, so the integrity key costs one
-    // pass over bytes that have been paid for.
-    sink.set_source_hash(crate::document_fold::source_hash(bytes));
-
-    let mut archive = archive::open(bytes, limits)?;
+fn parse(upload: &Upload, limits: &Effective, metrics: &Metrics, sink: &Sink) -> Result<(), Abort> {
+    let mut archive = archive::open(upload, limits)?;
     let archive::Scan { entries, unusable } = archive::scan(&mut archive)?;
     let index: HashMap<String, usize> = entries
         .iter()
@@ -560,12 +389,14 @@ fn parse(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> Re
     // --- Is this an EPUB at all? -------------------------------------------
     let obfuscated = match index.get(ENCRYPTION_PATH) {
         Some(&position) => {
+            archive::check_package_document(&entries[position])?;
             let descriptor = read_at(
                 &mut archive,
                 &entries[position],
                 limits,
                 &mut budget,
                 metrics,
+                sink,
             )?;
             obfuscated_entries(&descriptor, &index)?
         }
@@ -579,6 +410,8 @@ fn parse(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> Re
         MIMETYPE_PATH,
         limits,
         &mut budget,
+        metrics,
+        sink,
     )?
     .filter(|bytes| bytes.len() as u64 <= MAX_MIMETYPE_BYTES)
     .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned());
@@ -616,15 +449,16 @@ fn parse(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> Re
     }
 
     // --- container.xml -> OPF ----------------------------------------------
+    archive::check_package_document(&entries[container_position])?;
     let container = read_at(
         &mut archive,
         &entries[container_position],
         limits,
         &mut budget,
         metrics,
+        sink,
     )?;
-    let opf_href = opf::parse_container(&container)
-        .map_err(|e| Status::invalid_argument(format!("{CONTAINER_PATH}: {e}")))?;
+    let opf_href = opf::parse_container(&container).map_err(|e| e.status(CONTAINER_PATH))?;
     let Ok(Target::Entry(opf_path)) = href::resolve("", &opf_href) else {
         return Err(Status::invalid_argument(format!(
             "{CONTAINER_PATH} names an unusable rootfile {opf_href:?}"
@@ -638,15 +472,17 @@ fn parse(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> Re
         .into());
     };
 
+    archive::check_package_document(&entries[opf_position])?;
     let opf_bytes = read_at(
         &mut archive,
         &entries[opf_position],
         limits,
         &mut budget,
         metrics,
+        sink,
     )?;
-    let package: Package = opf::parse_package(&opf_bytes)
-        .map_err(|e| Status::invalid_argument(format!("{opf_path}: {e}")))?;
+    let package: Package = opf::parse_package(&opf_bytes, limits.max_package_items())
+        .map_err(|e| e.status(&opf_path))?;
     let opf_dir = href::parent_dir(&opf_path).to_owned();
     package_warnings(&package, &opf_path, &mut warnings);
 
@@ -942,6 +778,11 @@ fn parse(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> Re
     let mut preread = Preread::default();
     if limits.parse_navigation
         && let Some(source) = &navigation_source
+        && small_enough(
+            &entries[source.entry],
+            &resolved[source.position].path,
+            &mut warnings,
+        )
     {
         let target = &resolved[source.position];
         let bytes = preread.read(
@@ -951,6 +792,7 @@ fn parse(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> Re
             limits,
             &mut budget,
             metrics,
+            sink,
         )?;
         let parsed = if source.from_ncx {
             nav::parse_ncx(&bytes, &target.path)
@@ -993,87 +835,42 @@ fn parse(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> Re
         }
     }
 
-    let overlays = overlay_links(&resolved, &by_id);
+    let overlays = overlays::links(&resolved, &by_id);
     if limits.parse_media_overlays {
-        // The last pair each overlay serves, so one shared by several
-        // chapters is inflated once and held no longer than it is needed.
-        let last_use: HashMap<usize, usize> = overlays
-            .iter()
-            .enumerate()
-            .filter_map(|(at, (_, overlay))| resolved[*overlay].entry.map(|entry| (entry, at)))
-            .collect();
-        for (at, (position, overlay)) in overlays.iter().enumerate() {
-            let Some(entry) = resolved[*overlay].entry else {
-                continue;
-            };
-            let path = resolved[*overlay].path.clone();
-            let bytes =
-                preread.read(&mut archive, &entries, entry, limits, &mut budget, metrics)?;
-            let parsed = smil::parse_overlay(&bytes, &path);
-            if will_emit.contains(&entry) || last_use[&entry] > at {
-                preread.keep(entry, bytes);
-            }
-            if parsed.is_empty() {
-                warnings.push(
-                    pb::ParseWarningCode::Metadata,
-                    &path,
-                    match &parsed.broken_at {
-                        Some(broken) => {
-                            format!("the media overlay broke before declaring any cue: {broken}")
-                        }
-                        None => {
-                            "the media overlay declared no cues this server could read".to_owned()
-                        }
-                    },
-                );
-                continue;
-            }
-            if let Some(broken) = &parsed.broken_at {
-                warnings.push(
-                    pb::ParseWarningCode::IncompleteStructure,
-                    &path,
-                    format!(
-                        "the media overlay stopped being readable part way through, so it \
-                         holds only the {} cues before the break: {broken}",
-                        parsed.cues.len()
-                    ),
-                );
-            }
-            if parsed.unreadable_clocks > 0 {
-                warnings.push(
-                    pb::ParseWarningCode::Metadata,
-                    &path,
-                    format!(
-                        "{} clip bounds in the media overlay are not SMIL clock values; those \
-                         cues carry no start or end time rather than a zero one",
-                        parsed.unreadable_clocks
-                    ),
-                );
-            }
-            sink.emit(pb::parse_epub_response::Event::MediaOverlay(
-                pb::MediaOverlay {
-                    source_href: parsed.source_href.clone(),
-                    chapter_href: resolved[*position].path.clone(),
-                    cues: parsed
-                        .cues
-                        .iter()
-                        .map(|cue| pb::MediaOverlayCue {
-                            text_href: cue.text_href.clone(),
-                            audio_href: cue.audio_href.clone(),
-                            start_time: cue.start_time,
-                            end_time: cue.end_time,
-                            identifier: cue.identifier.clone(),
-                        })
-                        .collect(),
-                },
-            ))?;
-        }
+        overlays::emit(
+            &overlays,
+            &resolved,
+            |entry, path, again, warnings| {
+                if !small_enough(&entries[entry], path, warnings) {
+                    return Ok(smil::Overlay::default());
+                }
+                let bytes = preread.read(
+                    &mut archive,
+                    &entries,
+                    entry,
+                    limits,
+                    &mut budget,
+                    metrics,
+                    sink,
+                )?;
+                let parsed = smil::parse_overlay(&bytes, path);
+                if again || will_emit.contains(&entry) {
+                    preread.keep(entry, bytes);
+                }
+                overlays::report(&parsed, path, warnings);
+                Ok(parsed)
+            },
+            &mut warnings,
+            sink,
+        )?;
+        // The cap may have ended the pass before an entry's last reading.
+        preread.entries.retain(|entry, _| will_emit.contains(entry));
     }
     let overlay_href = |position: usize| -> String {
+        // In manifest order, one for each owner at most.
         overlays
-            .iter()
-            .find(|(owner, _)| *owner == position)
-            .map(|(_, overlay)| resolved[*overlay].path.clone())
+            .binary_search_by_key(&position, |(owner, _)| *owner)
+            .map(|at| resolved[overlays[at].1].path.clone())
             .unwrap_or_default()
     };
 
@@ -1113,6 +910,7 @@ fn parse(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> Re
                 limits,
                 &mut budget,
                 metrics,
+                sink,
             )?,
         };
         // When the chapter is a fallback, the spine item it stands in for is
@@ -1164,6 +962,7 @@ fn parse(bytes: &[u8], limits: &Effective, metrics: &Metrics, sink: &Sink) -> Re
     );
 
     // --- status --------------------------------------------------------------
+    sink.set_source_hash(|| upload.source_hash());
     sink.emit(pb::parse_epub_response::Event::Status(pb::ParseStatus {
         chapters_emitted: chapters,
         resources_emitted: emitted,
@@ -1319,24 +1118,23 @@ fn navigation_source(
     })
 }
 
-/// Every `(narrated item, its overlay)` pair the manifest declares.
-///
-/// Both halves are manifest positions. The `media-overlay` attribute names an
-/// item `id`, so an attribute pointing at nothing yields no pair rather than a
-/// dangling one.
-fn overlay_links(resolved: &[Resolved<'_>], by_id: &HashMap<&str, usize>) -> Vec<(usize, usize)> {
-    resolved
-        .iter()
-        .enumerate()
-        .filter_map(|(position, target)| {
-            let overlay = *by_id.get(target.item.media_overlay.as_str())?;
-            // An overlay whose href is no archive path has no path to report.
-            resolved[overlay]
-                .unusable
-                .is_none()
-                .then_some((position, overlay))
-        })
-        .collect()
+/// Whether a navigation document or a media overlay is small enough to be
+/// parsed. One that is not is reported, and goes out as a resource like any
+/// other.
+fn small_enough(entry: &EntryInfo, path: &str, warnings: &mut Warnings) -> bool {
+    let fits = entry.declared_size <= archive::MAX_PACKAGE_DOCUMENT_BYTES;
+    if !fits {
+        warnings.push(
+            pb::ParseWarningCode::Metadata,
+            path,
+            format!(
+                "it is {} bytes, and one over {} is not read for its entries or cues",
+                entry.declared_size,
+                archive::MAX_PACKAGE_DOCUMENT_BYTES
+            ),
+        );
+    }
+    fits
 }
 
 /// The display names of a list of credited contributors.
@@ -1407,7 +1205,7 @@ fn emit_resource(
 ) -> Result<(), Abort> {
     let content = match preread {
         Some(bytes) => bytes,
-        None => read_at(archive, entry, limits, budget, metrics)?,
+        None => read_at(archive, entry, limits, budget, metrics, sink)?,
     };
     sink.emit(pb::parse_epub_response::Event::Resource(pb::Resource {
         href: target.path.clone(),
@@ -1422,20 +1220,24 @@ fn emit_resource(
     Ok(())
 }
 
-/// Inflate one entry, counting what it cost.
+/// Inflate one entry, counting what it cost as it is spent, and stopping
+/// between chunks once nobody is waiting for the bytes.
 fn read_at(
     archive: &mut MemoryArchive<'_>,
     entry: &EntryInfo,
     limits: &Effective,
     budget: &mut Budget,
     metrics: &Metrics,
-) -> Result<Vec<u8>, Status> {
-    let bytes = archive::read_entry(archive, entry, limits, budget)?;
-    metrics.inflated(bytes.len() as u64);
-    Ok(bytes)
+    sink: &Sink,
+) -> Result<Vec<u8>, Abort> {
+    archive::read_entry(archive, entry, limits, budget, |inflated| {
+        metrics.inflated(inflated);
+        sink.check()
+    })
 }
 
 /// Inflate an entry by name, if the archive has it.
+#[allow(clippy::too_many_arguments)] // One call site; each argument is a distinct concern.
 fn read_named(
     archive: &mut MemoryArchive<'_>,
     entries: &[EntryInfo],
@@ -1443,11 +1245,13 @@ fn read_named(
     name: &str,
     limits: &Effective,
     budget: &mut Budget,
-) -> Result<Option<Vec<u8>>, Status> {
+    metrics: &Metrics,
+    sink: &Sink,
+) -> Result<Option<Vec<u8>>, Abort> {
     let Some(&position) = index.get(name) else {
         return Ok(None);
     };
-    archive::read_entry(archive, &entries[position], limits, budget).map(Some)
+    read_at(archive, &entries[position], limits, budget, metrics, sink).map(Some)
 }
 
 /// The wire form of an OPF metadata element's kind.

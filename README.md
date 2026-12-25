@@ -94,6 +94,19 @@ only ever be lowered from the wire. Zero means "use the server default".
 | `include_all_resources` | emit fonts, audio, video and everything else too (absent = false) |
 | `emit_document` | also fold the call into one `Document` event (default false) |
 
+The package document has fixed limits of its own, because a small archive can
+hold an OPF that lists millions of files it does not have. It may list twice
+`max_entries` manifest items and as many spine items (20 000 each by default,
+more when the server's `max_entries` is raised) and 10 000 metadata elements.
+It, `container.xml` and `encryption.xml` may be 16 MiB each. A book past one
+of them is refused with `RESOURCE_EXHAUSTED` before any event.
+
+The navigation document and each media overlay may be 16 MiB too. A larger one
+is not read, which is a warning on `status`; the book is still sent. The cues
+of one book may take 256 MiB in memory, which is more than a million. They
+count once for every chapter they are sent for, and the overlays past that are
+left out with a warning.
+
 **Response.** A successful stream is exactly one `info`, then `chapter` events
 in spine order interleaved with `resource` events in archive order, then, only
 when `emit_document` was set, one `document`, then one `status`.
@@ -193,9 +206,9 @@ Events already delivered stay valid.
 | Code | When |
 |---|---|
 | `RESOURCE_EXHAUSTED` | upload, entry count, total inflated size or an entry's compression ratio over its cap, or the server already holding as much upload as its process-wide budget allows |
-| `INVALID_ARGUMENT` | not a ZIP, truncated, or an EPUB whose `container.xml`, OPF or spine is missing or unusable, a spine href that escapes the archive included |
+| `INVALID_ARGUMENT` | not a ZIP, truncated, or an EPUB whose `container.xml`, OPF or spine is missing or unusable, a spine href that escapes the archive included; also a `grpc-timeout` header that is not a gRPC timeout |
 | `UNIMPLEMENTED` | a ZIP that is not an EPUB, or one this build cannot open: DRM, entry encryption, or a compression method outside store and deflate |
-| `DEADLINE_EXCEEDED` | no request frame arrived within the idle timeout, the whole upload was not in within the upload timeout, or the client took no response event for 30 s while the book was being sent (the events it did receive are not the whole book) |
+| `DEADLINE_EXCEEDED` | no request frame arrived within the idle timeout, the whole upload was not in within the upload timeout, or the client took no response event for 30 s while the book was being sent (the events it did receive are not the whole book); also when the deadline the caller set on the call (`grpc-timeout`) passes during the upload, the wait for a parse slot or the parse, or before the client has read the whole book |
 | `INTERNAL` | a bug here; the parser panicked |
 
 `grpc.health.v1.Health` is registered and reports
@@ -249,8 +262,19 @@ Metrics are one line on stdout per interval:
 
 ```text
 grpc-epub metrics parses_started=3 parses_succeeded=3 parses_failed=0 \
+  parses_abandoned=0 \
   chapters_emitted=214 resources_emitted=88 bytes_uploaded=4194304 bytes_inflated=9437184
 ```
+
+`parses_started` counts calls whose upload was complete and whose parse began.
+Of those, `parses_failed` ended with an error status, and in `parses_abandoned`
+the client hung up before the book was sent. A book that was parsed to its end
+counts as succeeded, also when its client did not read it in time. A call that ends before its parse,
+during the upload or while it waits for a slot, is in none of the three.
+
+A parse looks whether its client is still there, and whether the deadline of
+the call has passed, after every 64 KiB it inflates, before it parses an entry
+and before every event.
 
 ## Hostile input
 
@@ -315,11 +339,14 @@ network on the parse path.
 | `proto/ai/pipestream/epub/v1/` | the wire contract; `buf lint` is the gate |
 | `proto/ai/pipestream/document/v1/` | the Document schema, vendored byte-identical from gRParse; never edited here |
 | `src/gen/` | `buf generate` output plus the reflection descriptor; never hand-edited |
+| `src/upload.rs` | the upload in memory: its record count, kept while the chunks arrive, and its hash |
 | `src/archive.rs` | ZIP opening, the entry scan, and the zip-bomb budget |
 | `src/datetime.rs` | W3CDTF dates read as instants, for the schema's typed date fields |
 | `src/opf.rs` | `container.xml` and OPF parsing, the metadata refinement model, and the entity policy |
+| `src/encryption.rs` | `encryption.xml`: which entries are font-obfuscated, and which books are DRM'd |
 | `src/nav.rs` | the EPUB 3 navigation document and the EPUB 2 NCX |
 | `src/smil.rs` | media-overlay cues and SMIL clock values |
+| `src/extract/overlays.rs` | the overlay pass: each overlay read once, the cap on a book's cues |
 | `src/href.rs` | path normalization and the traversal policy |
 | `src/extract.rs` | the parse driver and the emission order |
 | `src/document_fold.rs` | the opt-in Document projection and its integrity checker |

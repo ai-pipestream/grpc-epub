@@ -53,23 +53,30 @@ service EpubParseService {
   // failed stream ends with a gRPC status and no `status` event:
   //
   //   RESOURCE_EXHAUSTED  the upload, entry count, total decompressed size or
-  //                       an entry's compression ratio exceeded its cap, or
-  //                       the upload would take the server past the upload
-  //                       bytes it holds across every call
+  //                       an entry's compression ratio exceeded its cap, the
+  //                       package documents are larger or list more than a
+  //                       book may (see the README), or the upload would
+  //                       take the server past the upload bytes it holds
+  //                       across every call
   //                       (ServerLimits.max_buffered_upload_mib)
   //   INVALID_ARGUMENT    not a ZIP, truncated, or an EPUB whose
   //                       container.xml, OPF or spine is missing or unusable,
   //                       path traversal in a spine href included (an
   //                       unusable entry name or resource href only leaves
-  //                       that file out, with a warning)
+  //                       that file out, with a warning); also a
+  //                       grpc-timeout header that is not a gRPC timeout
   //   UNIMPLEMENTED       a ZIP that is not an EPUB, or an EPUB the server
   //                       cannot open: DRM (an encryption.xml declaring
   //                       anything but font obfuscation), entry encryption,
   //                       or a compression method outside store and deflate
-  //   DEADLINE_EXCEEDED   no request frame arrived within the server's idle
-  //                       timeout, or the client took no response event
-  //                       for 30 s while the book was being sent, so the
-  //                       events it did receive are not the whole book
+  //   DEADLINE_EXCEEDED   the deadline the caller set on the call passed
+  //                       during the upload, the wait for a parse slot or
+  //                       the parse, or before the client had read the whole
+  //                       book, no request frame arrived within the
+  //                       server's idle timeout, or the client took no
+  //                       response event for 30 s while the book was being
+  //                       sent, so the events it did receive are not the
+  //                       whole book
   //   INTERNAL            a bug here; the parser panicked
   //
   // Events already delivered before a failure remain valid. They describe

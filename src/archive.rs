@@ -42,6 +42,7 @@ use zip::result::ZipError;
 use zip::{CompressionMethod, ZipArchive};
 
 use crate::limits::Effective;
+use crate::upload::Upload;
 
 /// An archive over borrowed bytes. Nothing is copied to open it.
 pub type MemoryArchive<'a> = ZipArchive<Cursor<&'a [u8]>>;
@@ -50,7 +51,7 @@ pub type MemoryArchive<'a> = ZipArchive<Cursor<&'a [u8]>>;
 const READ_CHUNK: usize = 64 * 1024;
 
 /// The signature every central directory record starts with (APPNOTE 4.3.12).
-const CENTRAL_RECORD_SIGNATURE: &[u8; 4] = b"PK\x01\x02";
+pub const CENTRAL_RECORD_SIGNATURE: &[u8; 4] = b"PK\x01\x02";
 
 /// Length of a central directory record before its name (APPNOTE 4.3.12).
 const CENTRAL_RECORD_FIXED: usize = 46;
@@ -127,6 +128,29 @@ pub fn zip_status(error: &ZipError) -> Status {
     }
 }
 
+/// Refuse an upload, whole or still arriving, that holds the signatures of
+/// more directory records than the call allows entries.
+///
+/// `ZipArchive::new` parses every record the central directory declares, and
+/// allocates for each, before anyone can ask it how many there are: a 256 MiB
+/// upload of forged ZIP64 records costs it gigabytes. Each record it parses
+/// starts with this signature, so the number of signatures in the upload
+/// bounds what it will build. A conforming archive holds one per entry, plus
+/// whatever its stored payloads happen to contain.
+///
+/// # Errors
+///
+/// `RESOURCE_EXHAUSTED` when there are more.
+pub fn check_records(upload: &Upload, limits: &Effective) -> Result<(), Status> {
+    if upload.records() <= limits.max_entries as usize {
+        return Ok(());
+    }
+    Err(Status::resource_exhausted(format!(
+        "the archive holds more central directory records than the {} entries allowed",
+        limits.max_entries
+    )))
+}
+
 /// Open an in-memory archive.
 ///
 /// # Errors
@@ -134,31 +158,15 @@ pub fn zip_status(error: &ZipError) -> Status {
 /// `INVALID_ARGUMENT` when the bytes are not a ZIP, are truncated, or name
 /// one path in two central directory records, `RESOURCE_EXHAUSTED` when the
 /// archive declares more entries than the call allows.
-pub fn open<'a>(bytes: &'a [u8], limits: &Effective) -> Result<MemoryArchive<'a>, Status> {
+pub fn open<'a>(upload: &'a Upload, limits: &Effective) -> Result<MemoryArchive<'a>, Status> {
+    let bytes = upload.bytes();
     if bytes.is_empty() {
         return Err(Status::invalid_argument(
             "the upload was empty; send the EPUB as one or more `chunk` frames",
         ));
     }
 
-    // `ZipArchive::new` parses every record the central directory declares,
-    // and allocates for each, before the count below can be checked: a
-    // 256 MiB upload of forged ZIP64 records costs it gigabytes. Each record
-    // it parses starts with this signature, so the number of signatures in
-    // the upload bounds what it will build, and counting them is one pass
-    // over bytes already in memory. A conforming archive holds one per entry,
-    // plus whatever its stored payloads happen to contain.
-    let records = bytes
-        .windows(CENTRAL_RECORD_SIGNATURE.len())
-        .filter(|window| window == CENTRAL_RECORD_SIGNATURE)
-        .count();
-    if records > limits.max_entries as usize {
-        return Err(Status::resource_exhausted(format!(
-            "the archive holds {records} central directory records, over the {} entries allowed",
-            limits.max_entries
-        )));
-    }
-
+    check_records(upload, limits)?;
     let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|e| zip_status(&e))?;
 
     let entries = u32::try_from(archive.len()).unwrap_or(u32::MAX);
@@ -248,6 +256,28 @@ pub struct EntryInfo {
     /// Stored size as declared, capped at the offset of the central
     /// directory: an entry cannot be stored in more bytes than precede it.
     pub compressed_size: u64,
+}
+
+/// Largest package document this server parses itself: the container, the OPF
+/// and the encryption descriptor. The OPF of a Bible with a file per verse,
+/// about 31 000 items, is a third of it.
+pub const MAX_PACKAGE_DOCUMENT_BYTES: u64 = 16 * crate::limits::MIB;
+
+/// Refuse a package document that declares more than
+/// [`MAX_PACKAGE_DOCUMENT_BYTES`], before any of it is inflated. One that
+/// lies about its size fails as it is read.
+///
+/// # Errors
+///
+/// `RESOURCE_EXHAUSTED` when it is larger.
+pub fn check_package_document(entry: &EntryInfo) -> Result<(), Status> {
+    if entry.declared_size <= MAX_PACKAGE_DOCUMENT_BYTES {
+        return Ok(());
+    }
+    Err(Status::resource_exhausted(format!(
+        "{:?} is {} bytes, over the {MAX_PACKAGE_DOCUMENT_BYTES} allowed for a package document",
+        entry.name, entry.declared_size
+    )))
 }
 
 /// The central directory, read and checked.
@@ -348,17 +378,22 @@ pub fn scan(archive: &mut MemoryArchive<'_>) -> Result<Scan, Status> {
 
 /// Inflate one entry under the budget.
 ///
+/// `progress` is called with the size of every chunk as it comes out of the
+/// decompressor, and an error from it stops the entry there.
+///
 /// # Errors
 ///
 /// `RESOURCE_EXHAUSTED` when the entry would take the call over its total
 /// inflated budget or exceeds the per-entry compression ratio; otherwise
-/// whatever [`zip_status`] makes of the failure.
-pub fn read_entry(
+/// whatever [`zip_status`] makes of the failure, or the error `progress`
+/// returned.
+pub fn read_entry<E: From<Status>>(
     archive: &mut MemoryArchive<'_>,
     entry: &EntryInfo,
     limits: &Effective,
     budget: &mut Budget,
-) -> Result<Vec<u8>, Status> {
+    mut progress: impl FnMut(u64) -> Result<(), E>,
+) -> Result<Vec<u8>, E> {
     // The free checks first, against what the archive says about itself.
     check_budget(entry.declared_size, budget.remaining, &entry.name)?;
     check_ratio(
@@ -388,10 +423,11 @@ pub fn read_entry(
         // central directory understating the entry.
         let inflated = out.len() + read;
         if inflated > ceiling {
-            return Err(exhausted(&entry.name, budget.remaining));
+            return Err(exhausted(&entry.name, budget.remaining).into());
         }
         check_ratio(inflated as u64, entry.compressed_size, limits, &entry.name)?;
         out.extend_from_slice(&chunk[..read]);
+        progress(read as u64)?;
     }
     drop(file);
 
@@ -542,7 +578,8 @@ mod tests {
             "the forgery is a readable archive, so only the count stops it"
         );
 
-        let status = open(&forged, &Effective::default()).expect_err("over the entry cap");
+        let status =
+            open(&Upload::whole(&forged), &Effective::default()).expect_err("over the entry cap");
         assert_eq!(status.code(), tonic::Code::ResourceExhausted);
         assert!(
             status.message().contains("central directory records"),
@@ -553,14 +590,18 @@ mod tests {
 
     #[test]
     fn opening_empty_bytes_is_a_caller_error() {
-        let status = open(&[], &Effective::default()).expect_err("no archive in zero bytes");
+        let status =
+            open(&Upload::default(), &Effective::default()).expect_err("no archive in zero bytes");
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
     }
 
     #[test]
     fn opening_junk_is_a_caller_error() {
-        let status =
-            open(b"this is not a zip file at all", &Effective::default()).expect_err("not a zip");
+        let status = open(
+            &Upload::whole(b"this is not a zip file at all"),
+            &Effective::default(),
+        )
+        .expect_err("not a zip");
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
     }
 }

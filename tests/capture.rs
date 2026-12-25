@@ -254,6 +254,141 @@ async fn an_overlay_read_for_its_cues_is_inflated_once_and_not_held() {
     );
 }
 
+/// Every chapter gets its own overlay, in the order of the manifest, and all
+/// paths are the manifest's. This book spells a space `%20` in the names of
+/// its files as well, so its entries have other names than its hrefs mean.
+#[tokio::test]
+async fn cues_name_the_paths_of_the_chapters_and_resources() {
+    let item = |at: usize| {
+        format!(
+            "<item id=\"c{at}\" href=\"Part%201/ch%20{at}.xhtml\" \
+             media-type=\"application/xhtml+xml\" media-overlay=\"o{at}\"/>\
+             <item id=\"o{at}\" href=\"Part%201/ch%20{at}.smil\" \
+             media-type=\"application/smil+xml\"/>"
+        )
+    };
+    let mut book = common::shell().add(
+        common::OPF_PATH,
+        common::package(
+            &(item(1) + &item(2)),
+            "<itemref idref=\"c1\"/><itemref idref=\"c2\"/>",
+        ),
+    );
+    for at in [1, 2] {
+        book = book
+            .add(
+                &format!("OEBPS/Part%201/ch%20{at}.xhtml"),
+                common::chapter_xhtml("One", "Text"),
+            )
+            .add(
+                &format!("OEBPS/Part%201/ch%20{at}.smil"),
+                format!(
+                    "<smil><body><par><text src=\"ch%20{at}.xhtml#s\"/>\
+                     <audio src=\"ch%20{at}.mp3\"/></par></body></smil>"
+                ),
+            );
+    }
+    let options = pb::ParseOptions {
+        parse_media_overlays: Some(true),
+        ..Default::default()
+    };
+    let harness = common::start().await;
+    let events = harness
+        .parse(&book.build(), options)
+        .await
+        .expect("it parses");
+    let (chapters, overlays) = (common::chapters(&events), common::overlays(&events));
+    assert_eq!((chapters.len(), overlays.len()), (2, 2));
+    for (at, (chapter, overlay)) in chapters.iter().zip(overlays).enumerate() {
+        let stem = format!("OEBPS/Part 1/ch {}", at + 1);
+        assert_eq!(chapter.href, format!("{stem}.xhtml"));
+        assert_eq!(chapter.media_overlay_href, format!("{stem}.smil"));
+        assert_eq!(overlay.chapter_href, chapter.href);
+        assert_eq!(overlay.source_href, chapter.media_overlay_href);
+        assert_eq!(overlay.cues[0].text_href, format!("{stem}.xhtml#s"));
+        assert_eq!(overlay.cues[0].audio_href, format!("{stem}.mp3"));
+    }
+}
+
+/// Two hrefs may reach one entry: `%20` as the producer wrote it, and `%2520`
+/// as the specification wants that name spelled. The entry is still inflated
+/// once, and each overlay's cues are resolved against its own path.
+#[tokio::test]
+async fn an_overlay_reached_by_two_paths_is_inflated_once() {
+    let manifest = "\
+        <item id=\"c1\" href=\"text/chap1.xhtml\" media-type=\"application/xhtml+xml\" media-overlay=\"o1\"/>\
+        <item id=\"c2\" href=\"text/chap2.xhtml\" media-type=\"application/xhtml+xml\" media-overlay=\"o2\"/>\
+        <item id=\"o1\" href=\"a%201/o.smil\" media-type=\"application/smil+xml\"/>\
+        <item id=\"o2\" href=\"a%25201/o.smil\" media-type=\"application/smil+xml\"/>";
+    let book = common::shell()
+        .add(
+            common::OPF_PATH,
+            common::package(manifest, "<itemref idref=\"c1\"/><itemref idref=\"c2\"/>"),
+        )
+        .add(common::CHAP1, common::chapter_xhtml("One", "Text"))
+        .add(common::CHAP2, common::chapter_xhtml("Two", "Text"))
+        .add(
+            "OEBPS/a%201/o.smil",
+            "<smil><body><par><text src=\"t.xhtml\"/></par></body></smil>",
+        )
+        .build();
+    let options = pb::ParseOptions {
+        parse_media_overlays: Some(true),
+        ..Default::default()
+    };
+    let harness = common::start().await;
+    let events = harness.parse(&book, options).await.expect("it parses");
+    let paths: Vec<_> = common::overlays(&events)
+        .iter()
+        .map(|overlay| (&overlay.source_href[..], &overlay.cues[0].text_href[..]))
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            ("OEBPS/a 1/o.smil", "OEBPS/a 1/t.xhtml"),
+            ("OEBPS/a%201/o.smil", "OEBPS/a%201/t.xhtml"),
+        ]
+    );
+    let without = harness.parse_ok(&book).await;
+    assert_eq!(
+        common::status(&events).entries_read,
+        common::status(&without).entries_read + 1
+    );
+}
+
+/// Nor is a path always one entry: when no entry has the decoded name, each
+/// href falls back to the entry it spells.
+#[tokio::test]
+async fn two_overlays_with_one_path_keep_their_own_cues() {
+    let manifest = "\
+        <item id=\"c1\" href=\"text/chap1.xhtml\" media-type=\"application/xhtml+xml\" media-overlay=\"o1\"/>\
+        <item id=\"c2\" href=\"text/chap2.xhtml\" media-type=\"application/xhtml+xml\" media-overlay=\"o2\"/>\
+        <item id=\"o1\" href=\"a%20b/o.smil\" media-type=\"application/smil+xml\"/>\
+        <item id=\"o2\" href=\"a%20b%2Fo.smil\" media-type=\"application/smil+xml\"/>";
+    let smil = |text: &str| format!("<smil><body><par><text src=\"{text}\"/></par></body></smil>");
+    let book = common::shell()
+        .add(
+            common::OPF_PATH,
+            common::package(manifest, "<itemref idref=\"c1\"/><itemref idref=\"c2\"/>"),
+        )
+        .add(common::CHAP1, common::chapter_xhtml("One", "Text"))
+        .add(common::CHAP2, common::chapter_xhtml("Two", "Text"))
+        .add("OEBPS/a%20b/o.smil", smil("one.xhtml"))
+        .add("OEBPS/a%20b%2Fo.smil", smil("two.xhtml"))
+        .build();
+    let options = pb::ParseOptions {
+        parse_media_overlays: Some(true),
+        ..Default::default()
+    };
+    let harness = common::start().await;
+    let events = harness.parse(&book, options).await.expect("it parses");
+    let texts: Vec<_> = common::overlays(&events)
+        .iter()
+        .map(|overlay| &overlay.cues[0].text_href[..])
+        .collect();
+    assert_eq!(texts, ["OEBPS/a b/one.xhtml", "OEBPS/a b/two.xhtml"]);
+}
+
 #[tokio::test]
 async fn an_epub_2_book_falls_back_to_its_ncx() {
     let harness = common::start().await;

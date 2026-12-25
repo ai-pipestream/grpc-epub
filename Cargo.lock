@@ -241,6 +241,9 @@ dependencies = [
 name = "grpc-epub"
 version = "0.1.0"
 dependencies = [
+ "hyper",
+ "hyper-util",
+ "memchr",
  "prost",
  "prost-types",
  "quick-xml",
@@ -250,6 +253,8 @@ dependencies = [
  "tonic-health",
  "tonic-prost",
  "tonic-reflection",
+ "tower-layer",
+ "tower-service",
  "zip",
 ]
 

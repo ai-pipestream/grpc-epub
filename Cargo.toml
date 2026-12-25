@@ -12,6 +12,8 @@ rust-version = "1.89"
 publish = false # Server binary; not a library for crates.io.
 
 [dependencies]
+# Finds the ZIP signatures in an upload; already under quick-xml.
+memchr = "2"
 prost = "0.14.6"
 # `google.protobuf.Value` in the vendored Document schema: prost maps the
 # well-known types to this crate rather than regenerating them.
@@ -26,6 +28,8 @@ tonic = { version = "0.14.9", features = ["gzip", "zstd"] }
 tonic-health = "0.14.9"
 tonic-prost = "0.14.9"
 tonic-reflection = "0.14.9"
+# Names the type of the server builder; already under tonic.
+tower-layer = "0.3"
 # `default-features = false` plus `deflate` is the zip policy from
 # docs/design.md expressed as a build flag: store and deflate are decodable,
 # and every other method (bzip2, lzma, xz, zstd, ppmd, deflate64) plus AES
@@ -37,7 +41,14 @@ zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 [dev-dependencies]
 # Tests author every EPUB fixture in memory with the same crate that reads
 # them; nothing binary is committed.
+tokio = { version = "1.54.1", features = ["test-util"] }
 tokio-stream = { version = "0.1.19", features = ["net"] }
+# tonic's own client ends a call at its deadline by itself, so the tests of
+# what the server answers at a deadline speak HTTP/2 through hyper instead.
+# All three are already in the graph under tonic.
+hyper = { version = "1", features = ["client", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower-service = "0.3"
 
 [lints.rust]
 missing_docs = "warn"

@@ -13,8 +13,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tonic::transport::Server;
-
 use grpc_epub::limits::Limits;
 use grpc_epub::metrics::{self, Metrics};
 use grpc_epub::proto::{self, v1 as pb};
@@ -133,14 +131,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         upload_timeout.as_secs(),
     );
 
-    Server::builder()
-        .tcp_nodelay(true)
-        .tcp_keepalive(Some(Duration::from_secs(60)))
-        .http2_keepalive_interval(Some(Duration::from_secs(30)))
-        .http2_keepalive_timeout(Some(Duration::from_secs(10)))
-        .initial_stream_window_size(window)
-        .initial_connection_window_size(window)
-        .max_concurrent_streams(1024)
+    grpc_epub::service::server(window)
         .add_service(health_service)
         .add_service(reflection)
         .add_service(epub)
