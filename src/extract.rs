@@ -911,10 +911,10 @@ fn parse(upload: &Upload, limits: &Effective, metrics: &Metrics, sink: &Sink) ->
         }
     }
     let overlay_href = |position: usize| -> String {
+        // In manifest order, one for each owner at most.
         overlays
-            .iter()
-            .find(|(owner, _)| *owner == position)
-            .map(|(_, overlay)| resolved[*overlay].path.clone())
+            .binary_search_by_key(&position, |(owner, _)| *owner)
+            .map(|at| resolved[overlays[at].1].path.clone())
             .unwrap_or_default()
     };
 
