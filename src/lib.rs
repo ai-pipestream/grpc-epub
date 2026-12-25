@@ -44,6 +44,7 @@ pub mod archive;
 pub mod datetime;
 pub mod deadline;
 pub mod document_fold;
+pub mod encryption;
 pub mod extract;
 pub mod href;
 pub mod limits;

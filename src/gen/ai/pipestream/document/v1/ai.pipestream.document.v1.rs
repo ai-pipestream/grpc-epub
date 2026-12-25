@@ -383,6 +383,31 @@ pub struct GroupItem {
     /// beyond the upstream dialect).
     #[prost(message, optional, tag="12")]
     pub slide: ::core::option::Option<SlideMeta>,
+    /// The structured macro this group stands for, with the parameters the
+    /// source wrote on it, stamped once on the macro's group (extension
+    /// beyond the upstream dialect).
+    #[prost(message, optional, tag="13")]
+    pub r#macro: ::core::option::Option<MacroContext>,
+}
+/// MacroParameter is one named parameter of a structured macro. The value
+/// is the parameter's character data, or the resource the parameter names
+/// when it holds a pointer rather than text.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MacroParameter {
+    #[prost(string, tag="1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag="2")]
+    pub value: ::prost::alloc::string::String,
+}
+/// MacroContext is a structured macro's identity and parameters. It lives
+/// on the group that wraps the macro's body so the facts are stated once
+/// rather than copied onto every item the body produced.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MacroContext {
+    #[prost(string, tag="1")]
+    pub r#macro: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag="2")]
+    pub parameters: ::prost::alloc::vec::Vec<MacroParameter>,
 }
 /// RefItem is a JSON Pointer reference to another item in the document.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -3885,6 +3910,10 @@ pub enum WarningCode {
     /// or returned an error), so there is no model output for the page at
     /// all. The page has no items from that service.
     PageModelCallFailed = 38,
+    /// A model service refused page_no for the size of its render: the page
+    /// image was over the service's per-page byte cap, so it was never sent
+    /// to the model. The page has no items from that service.
+    PageTooLarge = 39,
     // -- Items -----------------------------------------------------------
 
     /// The table-structure model stopped before the end of the table at
@@ -4009,6 +4038,7 @@ impl WarningCode {
             Self::EnrichmentCropMissing => "WARNING_CODE_ENRICHMENT_CROP_MISSING",
             Self::PageRenderUnreadable => "WARNING_CODE_PAGE_RENDER_UNREADABLE",
             Self::PageModelCallFailed => "WARNING_CODE_PAGE_MODEL_CALL_FAILED",
+            Self::PageTooLarge => "WARNING_CODE_PAGE_TOO_LARGE",
             Self::TableStructureTruncated => "WARNING_CODE_TABLE_STRUCTURE_TRUNCATED",
             Self::TableGridOmitted => "WARNING_CODE_TABLE_GRID_OMITTED",
             Self::SheetCellsNotAdopted => "WARNING_CODE_SHEET_CELLS_NOT_ADOPTED",
@@ -4060,6 +4090,7 @@ impl WarningCode {
             "WARNING_CODE_ENRICHMENT_CROP_MISSING" => Some(Self::EnrichmentCropMissing),
             "WARNING_CODE_PAGE_RENDER_UNREADABLE" => Some(Self::PageRenderUnreadable),
             "WARNING_CODE_PAGE_MODEL_CALL_FAILED" => Some(Self::PageModelCallFailed),
+            "WARNING_CODE_PAGE_TOO_LARGE" => Some(Self::PageTooLarge),
             "WARNING_CODE_TABLE_STRUCTURE_TRUNCATED" => Some(Self::TableStructureTruncated),
             "WARNING_CODE_TABLE_GRID_OMITTED" => Some(Self::TableGridOmitted),
             "WARNING_CODE_SHEET_CELLS_NOT_ADOPTED" => Some(Self::SheetCellsNotAdopted),
@@ -5970,7 +6001,7 @@ impl StructuredDataKind {
         }
     }
 }
-/// VlmStopReason mirrors docling's VlmStopReason (docling 2.140): why a VLM
+/// VlmStopReason mirrors docling's VlmStopReason (docling 2.159): why a VLM
 /// generation ended. Upstream's "unspecified" member is the zero value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -5988,6 +6019,12 @@ pub enum VlmStopReason {
     ContentFiltered = 4,
     /// The inference call failed and produced no output ("inference_error").
     InferenceError = 5,
+    /// The engine stopped the generation because the output kept repeating
+    /// ("repetition"; vLLM finish_reason "repetition", docling #5621). The
+    /// content is incomplete, so the page is a partial success. Distinct from
+    /// GenerationTruncation.REPETITION, which flags a repetition this side
+    /// cancelled while streaming.
+    Repetition = 6,
 }
 impl VlmStopReason {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -6002,6 +6039,7 @@ impl VlmStopReason {
             Self::EndOfSequence => "VLM_STOP_REASON_END_OF_SEQUENCE",
             Self::ContentFiltered => "VLM_STOP_REASON_CONTENT_FILTERED",
             Self::InferenceError => "VLM_STOP_REASON_INFERENCE_ERROR",
+            Self::Repetition => "VLM_STOP_REASON_REPETITION",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -6013,6 +6051,7 @@ impl VlmStopReason {
             "VLM_STOP_REASON_END_OF_SEQUENCE" => Some(Self::EndOfSequence),
             "VLM_STOP_REASON_CONTENT_FILTERED" => Some(Self::ContentFiltered),
             "VLM_STOP_REASON_INFERENCE_ERROR" => Some(Self::InferenceError),
+            "VLM_STOP_REASON_REPETITION" => Some(Self::Repetition),
             _ => None,
         }
     }

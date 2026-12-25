@@ -248,6 +248,28 @@ pub struct EntryInfo {
     pub compressed_size: u64,
 }
 
+/// Largest package document this server parses itself: the container, the OPF
+/// and the encryption descriptor. The OPF of a Bible with a file per verse,
+/// about 31 000 items, is a third of it.
+pub const MAX_PACKAGE_DOCUMENT_BYTES: u64 = 16 * crate::limits::MIB;
+
+/// Refuse a package document that declares more than
+/// [`MAX_PACKAGE_DOCUMENT_BYTES`], before any of it is inflated. One that
+/// lies about its size fails as it is read.
+///
+/// # Errors
+///
+/// `RESOURCE_EXHAUSTED` when it is larger.
+pub fn check_package_document(entry: &EntryInfo) -> Result<(), Status> {
+    if entry.declared_size <= MAX_PACKAGE_DOCUMENT_BYTES {
+        return Ok(());
+    }
+    Err(Status::resource_exhausted(format!(
+        "{:?} is {} bytes, over the {MAX_PACKAGE_DOCUMENT_BYTES} allowed for a package document",
+        entry.name, entry.declared_size
+    )))
+}
+
 /// The central directory, read and checked.
 #[derive(Debug, Default)]
 pub struct Scan {

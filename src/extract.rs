@@ -54,6 +54,7 @@ use std::collections::{HashMap, HashSet};
 use tonic::Status;
 
 use crate::archive::{self, Budget, EntryInfo, MemoryArchive};
+use crate::encryption::{ENCRYPTION_PATH, obfuscated_entries};
 use crate::href::{self, Target};
 use crate::limits::Effective;
 use crate::metrics::Metrics;
@@ -66,10 +67,6 @@ use crate::{nav, smil};
 
 /// Archive path of the container document, fixed by the EPUB specification.
 const CONTAINER_PATH: &str = "META-INF/container.xml";
-
-/// Archive path of the encryption descriptor, which lists every resource the
-/// book stores encrypted or font-obfuscated. See [`obfuscated_entries`].
-const ENCRYPTION_PATH: &str = "META-INF/encryption.xml";
 
 /// Archive path of the media-type marker.
 const MIMETYPE_PATH: &str = "mimetype";
@@ -349,7 +346,7 @@ fn quoted(value: &str) -> String {
 /// means. Some producers write the literal `%20` into both the href and the
 /// entry name, and for those the decoded form matches nothing. Trying the raw
 /// form second costs one hash lookup and reads those books.
-fn lookup(
+pub(crate) fn lookup(
     index: &HashMap<String, usize>,
     decoded: &str,
     raw_base: &str,
@@ -360,55 +357,6 @@ fn lookup(
     }
     let raw = href::normalize(raw_base, raw_href.split('#').next().unwrap_or_default()).ok()?;
     index.get(&raw).copied()
-}
-
-/// Read `META-INF/encryption.xml` as policy: the archive entries the book
-/// stores font-obfuscated, or a refusal.
-///
-/// Font obfuscation is not DRM. Retail books, and books built by InDesign or
-/// Calibre, routinely scramble the first kilobyte of each embedded font with
-/// the IDPF or Adobe algorithm, keyed by the book's own identifier, while
-/// every chapter and image stays plain; refusing them refused readable
-/// books. Any other algorithm, a record that names none, or a key wrapped for
-/// some reader's private key is real encryption, and the book is refused as a
-/// format this service does not implement.
-///
-/// Paths are relative to the container root. One that only resolves against
-/// `META-INF/`, a known producer slip, is read that way too, and one that
-/// names nothing in the archive obfuscates nothing.
-///
-/// # Errors
-///
-/// `UNIMPLEMENTED` for anything but font obfuscation, `INVALID_ARGUMENT` when
-/// the descriptor is not readable XML.
-fn obfuscated_entries(
-    descriptor: &[u8],
-    index: &HashMap<String, usize>,
-) -> Result<HashSet<usize>, Status> {
-    let records = opf::parse_encryption(descriptor)
-        .map_err(|e| Status::invalid_argument(format!("{ENCRYPTION_PATH}: {e}")))?;
-    if let Some(drm) = records.iter().find(|record| !record.is_obfuscation()) {
-        let algorithm = if drm.algorithm.is_empty() {
-            "an unnamed algorithm".to_owned()
-        } else {
-            format!("{:?}", drm.algorithm)
-        };
-        return Err(Status::unimplemented(format!(
-            "{ENCRYPTION_PATH} declares encryption with {algorithm}, which is not font \
-             obfuscation; DRM is not supported"
-        )));
-    }
-    Ok(records
-        .iter()
-        .filter_map(|record| {
-            ["", "META-INF"]
-                .into_iter()
-                .find_map(|base| match href::resolve(base, &record.uri) {
-                    Ok(Target::Entry(path)) => lookup(index, &path, base, &record.uri),
-                    _ => None,
-                })
-        })
-        .collect())
 }
 
 /// The whole parse, with every failure as a `?`.
@@ -440,6 +388,7 @@ fn parse(upload: &Upload, limits: &Effective, metrics: &Metrics, sink: &Sink) ->
     // --- Is this an EPUB at all? -------------------------------------------
     let obfuscated = match index.get(ENCRYPTION_PATH) {
         Some(&position) => {
+            archive::check_package_document(&entries[position])?;
             let descriptor = read_at(
                 &mut archive,
                 &entries[position],
@@ -499,6 +448,7 @@ fn parse(upload: &Upload, limits: &Effective, metrics: &Metrics, sink: &Sink) ->
     }
 
     // --- container.xml -> OPF ----------------------------------------------
+    archive::check_package_document(&entries[container_position])?;
     let container = read_at(
         &mut archive,
         &entries[container_position],
@@ -507,8 +457,7 @@ fn parse(upload: &Upload, limits: &Effective, metrics: &Metrics, sink: &Sink) ->
         metrics,
         sink,
     )?;
-    let opf_href = opf::parse_container(&container)
-        .map_err(|e| Status::invalid_argument(format!("{CONTAINER_PATH}: {e}")))?;
+    let opf_href = opf::parse_container(&container).map_err(|e| e.status(CONTAINER_PATH))?;
     let Ok(Target::Entry(opf_path)) = href::resolve("", &opf_href) else {
         return Err(Status::invalid_argument(format!(
             "{CONTAINER_PATH} names an unusable rootfile {opf_href:?}"
@@ -522,6 +471,7 @@ fn parse(upload: &Upload, limits: &Effective, metrics: &Metrics, sink: &Sink) ->
         .into());
     };
 
+    archive::check_package_document(&entries[opf_position])?;
     let opf_bytes = read_at(
         &mut archive,
         &entries[opf_position],
@@ -530,8 +480,8 @@ fn parse(upload: &Upload, limits: &Effective, metrics: &Metrics, sink: &Sink) ->
         metrics,
         sink,
     )?;
-    let package: Package = opf::parse_package(&opf_bytes)
-        .map_err(|e| Status::invalid_argument(format!("{opf_path}: {e}")))?;
+    let package: Package = opf::parse_package(&opf_bytes, limits.max_package_items())
+        .map_err(|e| e.status(&opf_path))?;
     let opf_dir = href::parent_dir(&opf_path).to_owned();
     package_warnings(&package, &opf_path, &mut warnings);
 

@@ -94,6 +94,13 @@ only ever be lowered from the wire. Zero means "use the server default".
 | `include_all_resources` | emit fonts, audio, video and everything else too (absent = false) |
 | `emit_document` | also fold the call into one `Document` event (default false) |
 
+The package document has fixed limits of its own, because a small archive can
+hold an OPF that lists millions of files it does not have. It may list twice
+`max_entries` manifest items and as many spine items (20 000 each by default,
+more when the server's `max_entries` is raised) and 10 000 metadata elements.
+It, `container.xml` and `encryption.xml` may be 16 MiB each. A book past one
+of them is refused with `RESOURCE_EXHAUSTED` before any event.
+
 **Response.** A successful stream is exactly one `info`, then `chapter` events
 in spine order interleaved with `resource` events in archive order, then, only
 when `emit_document` was set, one `document`, then one `status`.
@@ -330,6 +337,7 @@ network on the parse path.
 | `src/archive.rs` | ZIP opening, the entry scan, and the zip-bomb budget |
 | `src/datetime.rs` | W3CDTF dates read as instants, for the schema's typed date fields |
 | `src/opf.rs` | `container.xml` and OPF parsing, the metadata refinement model, and the entity policy |
+| `src/encryption.rs` | `encryption.xml`: which entries are font-obfuscated, and which books are DRM'd |
 | `src/nav.rs` | the EPUB 3 navigation document and the EPUB 2 NCX |
 | `src/smil.rs` | media-overlay cues and SMIL clock values |
 | `src/href.rs` | path normalization and the traversal policy |
