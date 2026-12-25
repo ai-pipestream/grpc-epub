@@ -306,6 +306,53 @@ fn a_shared_overlay_is_parsed_once() {
     assert!(matches!(outcome, Outcome::Complete), "{outcome:?}");
 }
 
+/// An overlay is still parsed for every path that leads to it. One without
+/// cues sends no event, so nothing else ends that work.
+#[test]
+fn an_overlay_with_many_paths_stops_being_parsed_at_the_deadline() {
+    let manifest: String = (0..3000)
+        .map(|at| {
+            format!(
+                "<item id=\"o{at}\" href=\"d{at}%2Fy/../o.smil\" \
+                 media-type=\"application/smil+xml\" media-overlay=\"o{at}\"/>"
+            )
+        })
+        .chain([
+            "<item id=\"c\" href=\"text/chap1.xhtml\" media-type=\"application/xhtml+xml\"/>"
+                .to_owned(),
+        ])
+        .collect();
+    let book = common::shell()
+        .add(
+            common::OPF_PATH,
+            common::package(&manifest, "<itemref idref=\"c\"/>"),
+        )
+        .add(common::CHAP1, common::chapter_xhtml("One", "Text"))
+        .add_stored(
+            "OEBPS/o.smil",
+            format!(
+                "<smil><body>{}</body></smil>",
+                "<seq/>".repeat(LARGE / 32 / 6)
+            ),
+        )
+        .build();
+    let metrics = Metrics::new();
+    let (tx, _rx) = mpsc::channel(10);
+    let limits = Effective {
+        parse_media_overlays: true,
+        ..Effective::default()
+    };
+    let start = Instant::now();
+    let sink = Sink::new(tx, PATIENCE, None).with_deadline(Some(start + Duration::from_secs(1)));
+    let outcome = extract::run(&Upload::whole(&book), &limits, &metrics, &sink);
+    let took = start.elapsed();
+    let Outcome::Failed(status) = outcome else {
+        panic!("the deadline passed, got {outcome:?}");
+    };
+    assert_eq!(status.code(), Code::DeadlineExceeded, "{status:?}");
+    assert!(took < Duration::from_secs(6), "it went on for {took:?}");
+}
+
 /// A client that cancels its upload has not sent a book: what arrived is not
 /// parsed, and not counted as a parse that failed.
 #[tokio::test]
