@@ -59,7 +59,8 @@ impl From<Status> for Abort {
 ///
 /// The optional Document fold also lives here, because this is the one place
 /// every outbound event passes through: an event that never reaches the client
-/// must not reach the projection either, and putting the fold anywhere else
+/// must not reach the projection either (but see [`Sink::leave_out`]), and
+/// putting the fold anywhere else
 /// would mean remembering to feed it at each `emit` call site.
 pub struct Sink {
     /// The channel feeding the tonic response stream.
@@ -133,6 +134,16 @@ impl Sink {
     pub fn set_source_hash(&self, hash: impl FnOnce() -> u64) {
         if let Some(fold) = self.fold.as_ref() {
             fold.borrow_mut().set_source_hash(hash());
+        }
+    }
+
+    /// Tell the projection of an event that is not sent because its bytes are
+    /// too many for the caller. The Document holds no bytes, so nothing is
+    /// missing from it: a picture that was left out is still a picture of the
+    /// book, and may be its cover.
+    pub(crate) fn leave_out(&self, event: &pb::parse_epub_response::Event) {
+        if let Some(fold) = self.fold.as_ref() {
+            fold.borrow_mut().consume(event);
         }
     }
 

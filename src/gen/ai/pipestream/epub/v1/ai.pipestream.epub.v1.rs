@@ -104,7 +104,8 @@ pub struct ParseOptions {
     ///
     /// A larger one that the include options selected is not inflated. It is
     /// counted in `ParseStatus.resources_skipped` and named by a
-    /// RESOURCE_TOO_LARGE warning. For a client that would throw a large image
+    /// RESOURCE_TOO_LARGE warning. The `document` event still has the picture of
+    /// an image that was left out this way. For a client that would throw a large image
     /// away: without this its bytes are inflated, charged to
     /// `max_uncompressed_mib` and sent first.
     ///

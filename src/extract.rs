@@ -768,21 +768,6 @@ fn parse(
             );
             continue;
         }
-        // What the archive declares is enough to go by: an entry that inflates
-        // past it ends the call.
-        let size = entries[entry].declared_size;
-        if size > limits.max_resource_bytes {
-            skipped += 1;
-            warnings.push(
-                pb::ParseWarningCode::ResourceTooLarge,
-                &target.path,
-                format!(
-                    "it is {size} bytes, and the call asked for none over {}",
-                    limits.max_resource_bytes
-                ),
-            );
-            continue;
-        }
         pending.push((entry, position));
     }
     // Archive order, which is what makes a resource arrive when its entry is
@@ -913,7 +898,7 @@ fn parse(
             .is_some_and(|(entry, _)| *entry < chapter_entry)
         {
             let (entry, position) = pending.next().expect("peeked");
-            emit_resource(
+            let sent = emit_resource(
                 &mut archive,
                 &entries[entry],
                 &resolved[position],
@@ -922,9 +907,11 @@ fn parse(
                 limits,
                 &mut budget,
                 metrics,
+                &mut warnings,
                 sink,
             )?;
-            emitted += 1;
+            emitted += u32::from(sent);
+            skipped += u32::from(!sent);
         }
 
         // A navigation document in the spine was read ahead to be parsed;
@@ -969,7 +956,7 @@ fn parse(
     }
 
     for (entry, position) in pending {
-        emit_resource(
+        let sent = emit_resource(
             &mut archive,
             &entries[entry],
             &resolved[position],
@@ -978,9 +965,11 @@ fn parse(
             limits,
             &mut budget,
             metrics,
+            &mut warnings,
             sink,
         )?;
-        emitted += 1;
+        emitted += u32::from(sent);
+        skipped += u32::from(!sent);
     }
 
     debug_assert!(
@@ -1118,7 +1107,8 @@ fn cover(resolved: &[Resolved<'_>], package: &Package) -> String {
         .unwrap_or_default()
 }
 
-/// Inflate an entry and send it as a `resource` event.
+/// Inflate an entry and send it as a `resource` event, unless it is larger
+/// than the caller can use. False when it was left out.
 ///
 /// `preread` carries bytes already inflated for this entry, if the navigation
 /// or media-overlay pass needed them before the walk reached it. Reusing them
@@ -1133,23 +1123,41 @@ fn emit_resource(
     limits: &Effective,
     budget: &mut Budget,
     metrics: &Metrics,
+    warnings: &mut Warnings,
     sink: &Sink,
-) -> Result<(), Abort> {
+) -> Result<bool, Abort> {
+    let resource = |content| {
+        pb::parse_epub_response::Event::Resource(pb::Resource {
+            href: target.path.clone(),
+            media_type: target.item.media_type.clone(),
+            kind: classify(&target.item.media_type) as i32,
+            content,
+            manifest_id: target.item.id.clone(),
+            properties: target.item.properties.clone(),
+            media_overlay_href: media_overlay_href.to_owned(),
+        })
+    };
+    // What the archive declares is enough to go by: an entry that inflates
+    // past it ends the call.
+    if entry.declared_size > limits.max_resource_bytes {
+        warnings.push(
+            pb::ParseWarningCode::ResourceTooLarge,
+            &target.path,
+            format!(
+                "it is {} bytes, and the call asked for none over {}",
+                entry.declared_size, limits.max_resource_bytes
+            ),
+        );
+        sink.leave_out(&resource(Vec::new()));
+        return Ok(false);
+    }
     let content = match preread {
         Some(bytes) => bytes,
         None => read_at(archive, entry, limits, budget, metrics, sink)?,
     };
-    sink.emit(pb::parse_epub_response::Event::Resource(pb::Resource {
-        href: target.path.clone(),
-        media_type: target.item.media_type.clone(),
-        kind: classify(&target.item.media_type) as i32,
-        content,
-        manifest_id: target.item.id.clone(),
-        properties: target.item.properties.clone(),
-        media_overlay_href: media_overlay_href.to_owned(),
-    }))?;
+    sink.emit(resource(content))?;
     metrics.resource_emitted();
-    Ok(())
+    Ok(true)
 }
 
 /// Inflate one entry, counting what it cost as it is spent, and stopping
