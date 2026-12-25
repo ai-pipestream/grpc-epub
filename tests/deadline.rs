@@ -548,6 +548,7 @@ async fn a_client_that_stops_reading_is_told_that_its_call_ended() {
         now.parses_failed > 0
     })
     .await;
+    assert_eq!(harness.metrics.snapshot().consumer_stalls, 1);
     let mut chapters = 0;
     let status = loop {
         match stream.message().await {

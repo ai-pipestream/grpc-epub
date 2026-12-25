@@ -267,6 +267,8 @@ async fn dropping_the_stream_early_frees_the_parser() {
         stopped.chapters_emitted < CHAPTERS as u64,
         "the parser finished the whole book for a client that had gone away"
     );
+    assert_eq!((stopped.parses_abandoned, stopped.parses_failed), (1, 0));
+    assert_eq!((stopped.infos_emitted, stopped.consumer_stalls), (1, 0));
 }
 
 /// A reader that stops taking events for longer than the stall window must

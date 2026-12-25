@@ -10,11 +10,14 @@
 //! table. Sizing knobs live here, safety limits live in
 //! [`grpc_epub::limits`].
 
+use std::env::VarError;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use grpc_epub::limits::Limits;
 use grpc_epub::metrics::{self, Metrics};
+use grpc_epub::metrics_http;
 use grpc_epub::proto::{self, v1 as pb};
 use grpc_epub::service::EpubGrpc;
 
@@ -71,6 +74,27 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or(DEFAULT_METRICS_INTERVAL_SECS),
         ),
     );
+
+    // Bound before anything is served: an address that cannot be used stops
+    // the server, as the one of the service does.
+    let metrics_addr: Option<SocketAddr> = match std::env::var("GRPC_EPUB_METRICS_ADDR") {
+        Ok(addr) if !addr.is_empty() => Some(
+            addr.parse()
+                .map_err(|error| format!("GRPC_EPUB_METRICS_ADDR={addr}: {error}"))?,
+        ),
+        Ok(_) | Err(VarError::NotPresent) => None,
+        Err(error) => return Err(format!("GRPC_EPUB_METRICS_ADDR: {error}").into()),
+    };
+    if let Some(addr) = metrics_addr {
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|error| format!("GRPC_EPUB_METRICS_ADDR={addr}: {error}"))?;
+        eprintln!(
+            "grpc-epub metrics at http://{}/metrics",
+            listener.local_addr()?
+        );
+        tokio::spawn(metrics_http::serve(listener, Arc::downgrade(&counters)));
+    }
 
     // Zero means "not set", as it does for every limit: an idle stream with
     // no bound is the failure the timeout exists to prevent.

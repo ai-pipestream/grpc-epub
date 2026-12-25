@@ -652,4 +652,14 @@ message ServerLimits {
   // shares with other calls that would stall them too. Retry once calls in
   // progress have finished.
   uint32 max_buffered_upload_mib = 8;
+
+  // Longest pause the server allows before the next frame of a request
+  // stream, in milliseconds. A call that sends nothing for longer ends with
+  // DEADLINE_EXCEEDED. Zero is what a server older than this field says.
+  uint64 idle_timeout_ms = 9;
+
+  // Longest the whole upload of a call may take, the options frame included,
+  // in milliseconds. Past it the call ends with DEADLINE_EXCEEDED, however
+  // steadily it was sending. Zero is what a server older than this field says.
+  uint64 upload_timeout_ms = 10;
 }

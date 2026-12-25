@@ -50,6 +50,7 @@
 //! item naming a file the spine already sends as a chapter sends nothing.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use tonic::Status;
 
@@ -105,7 +106,8 @@ const MAX_QUOTED_CHARS: usize = 120;
 /// channel. Everything stays in memory; nothing is written anywhere.
 #[must_use]
 pub fn run(upload: &Upload, limits: &Effective, metrics: &Metrics, sink: &Sink) -> Outcome {
-    let parsed = parse(upload, limits, metrics, sink).map_err(|abort| match abort {
+    let started = Instant::now();
+    let parsed = parse(upload, limits, metrics, sink, started).map_err(|abort| match abort {
         // What is wrong with the book is no answer to a call that is over.
         Abort::Failed(status) => sink.check().err().unwrap_or(Abort::Failed(status)),
         abort => abort,
@@ -364,7 +366,13 @@ pub(crate) fn lookup(
 
 /// The whole parse, with every failure as a `?`.
 #[allow(clippy::too_many_lines)] // A pipeline; splitting it would hide the order.
-fn parse(upload: &Upload, limits: &Effective, metrics: &Metrics, sink: &Sink) -> Result<(), Abort> {
+fn parse(
+    upload: &Upload,
+    limits: &Effective,
+    metrics: &Metrics,
+    sink: &Sink,
+    started: Instant,
+) -> Result<(), Abort> {
     let mut archive = archive::open(upload, limits)?;
     let archive::Scan { entries, unusable } = archive::scan(&mut archive)?;
     let index: HashMap<String, usize> = entries
@@ -671,6 +679,7 @@ fn parse(upload: &Upload, limits: &Effective, metrics: &Metrics, sink: &Sink) ->
         },
     };
     sink.emit(pb::parse_epub_response::Event::Info(info))?;
+    metrics.info_emitted(started.elapsed());
 
     // --- Plan the walk -------------------------------------------------------
     //

@@ -222,6 +222,7 @@ Events already delivered stay valid.
 | `GRPC_EPUB_WORKERS` | CPU count | tokio worker threads |
 | `GRPC_EPUB_WINDOW_BYTES` | `4194304` | HTTP/2 initial stream and connection window |
 | `GRPC_EPUB_METRICS_INTERVAL_SECS` | `60` | seconds between metrics lines on stdout; `0` disables |
+| `GRPC_EPUB_METRICS_ADDR` | unset | address, such as `0.0.0.0:9464`, on which `GET /metrics` gives the same counters to Prometheus; unset, nothing listens. It has no access control, so keep it inside your network |
 | `GRPC_EPUB_MAX_DOCUMENT_MIB` | `256` | compressed upload ceiling |
 | `GRPC_EPUB_MAX_UNCOMPRESSED_MIB` | `512` | total inflated ceiling per call |
 | `GRPC_EPUB_MAX_ENTRIES` | `10000` | archive entry ceiling |
@@ -237,8 +238,9 @@ A numeric variable that is set and is not a whole number (`20k`, `64MiB`)
 stops the server at startup with an error naming it, rather than running it
 on the default. A limit set to `0` means the default, as it always has.
 
-Every size limit is also readable at runtime through `GetServiceInfo` (the
-idle and upload timeouts are not on the wire; both are in the startup line).
+Every size limit, and the idle and upload timeouts, are also readable at
+runtime through `GetServiceInfo`, so a client can tell how long it may pause
+between two frames.
 The same RPC carries a `ui` block (`title`, `path`, `description`)
 advertising this service's tab in the shared demo shell.
 
@@ -262,15 +264,36 @@ Metrics are one line on stdout per interval:
 
 ```text
 grpc-epub metrics parses_started=3 parses_succeeded=3 parses_failed=0 \
-  parses_abandoned=0 \
-  chapters_emitted=214 resources_emitted=88 bytes_uploaded=4194304 bytes_inflated=9437184
+  parses_abandoned=0 consumer_stalls=0 infos_emitted=3 chapters_emitted=214 \
+  resources_emitted=88 bytes_uploaded=4194304 bytes_inflated=9437184 \
+  uploads_rejected_budget=0 uploads_timed_out=0 slot_waits=1 \
+  slot_wait_ms_total=120 time_to_info_ms_total=9 parse_ms_total=412
 ```
+
+With `GRPC_EPUB_METRICS_ADDR` set, `GET /metrics` gives each of them as
+`grpc_epub_<name>_total`.
 
 `parses_started` counts calls whose upload was complete and whose parse began.
 Of those, `parses_failed` ended with an error status, and in `parses_abandoned`
 the client hung up before the book was sent. A book that was parsed to its end
-counts as succeeded, also when its client did not read it in time. A call that ends before its parse,
-during the upload or while it waits for a slot, is in none of the three.
+counts as succeeded, also when its client did not read it in time. A call that
+ends before its parse, during the upload or while it waits for a slot, is in
+none of the three.
+
+What tells an operator how to size the server:
+
+- `slot_waits` and `slot_wait_ms_total`: calls that had to wait for a parse
+  slot, and for how long. Raise `GRPC_EPUB_MAX_CONCURRENT_PARSES` when they grow
+  and there is memory to spare.
+- `uploads_rejected_budget`: uploads refused because all uploads together had
+  used up `GRPC_EPUB_MAX_BUFFERED_UPLOAD_MIB`.
+- `uploads_timed_out`: uploads ended by the idle or the upload timeout.
+- `consumer_stalls`: of `parses_failed`, those whose client took no event for
+  30 s.
+- `time_to_info_ms_total` divided by `infos_emitted`: how long a client waits
+  for the first event once its book is there. `parse_ms_total` divided by
+  `parses_started`: how long a parse takes, with the time it waits for a client
+  that reads slowly.
 
 A parse looks whether its client is still there, and whether the deadline of
 the call has passed, after every 64 KiB it inflates, before it parses an entry
@@ -351,6 +374,7 @@ network on the parse path.
 | `src/extract.rs` | the parse driver and the emission order |
 | `src/document_fold.rs` | the opt-in Document projection and its integrity checker |
 | `src/service.rs` | tonic wiring, upload handling, concurrency bound, panic supervisor |
+| `src/metrics.rs`, `src/metrics_http.rs` | the counters, their log line and the page for Prometheus |
 | `src/limits.rs` | the ceilings and how a request is clamped to them |
 | `tests/` | fixtures the tests author in memory; nothing binary is committed |
 | `demos/node-client/` | the web viewer: a node:http-to-gRPC bridge plus its page |

@@ -539,6 +539,16 @@ pub struct ServerLimits {
     /// progress have finished.
     #[prost(uint32, tag="8")]
     pub max_buffered_upload_mib: u32,
+    /// Longest pause the server allows before the next frame of a request
+    /// stream, in milliseconds. A call that sends nothing for longer ends with
+    /// DEADLINE_EXCEEDED. Zero is what a server older than this field says.
+    #[prost(uint64, tag="9")]
+    pub idle_timeout_ms: u64,
+    /// Longest the whole upload of a call may take, the options frame included,
+    /// in milliseconds. Past it the call ends with DEADLINE_EXCEEDED, however
+    /// steadily it was sending. Zero is what a server older than this field says.
+    #[prost(uint64, tag="10")]
+    pub upload_timeout_ms: u64,
 }
 /// ResourceKind classifies a manifest entry that is not a spine chapter.
 ///
