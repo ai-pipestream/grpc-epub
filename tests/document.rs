@@ -348,3 +348,47 @@ async fn an_image_page_is_a_picture_in_its_chapter_group() {
     assert_eq!(image.mimetype, "image/jpeg");
     assert!(integrity_errors(document).is_empty());
 }
+
+/// An image too large for the caller is not sent, and the Document says the
+/// same about the book as it does with the image: the Document never held its
+/// bytes.
+#[tokio::test]
+async fn an_image_left_out_for_its_size_is_still_in_the_document() {
+    let harness = common::start().await;
+    for book in [common::minimal(), common::image_first(), common::with_nav()] {
+        let whole = harness
+            .parse(&book, with_document())
+            .await
+            .expect("the book should parse");
+        let options = pb::ParseOptions {
+            max_resource_bytes: 1,
+            ..with_document()
+        };
+        let events = harness
+            .parse(&book, options)
+            .await
+            .expect("the book should parse");
+        assert!(common::resources(&events).is_empty());
+
+        let mut document = common::documents(&events)[0].clone();
+        let said = document.warnings.iter().map(|warning| warning.code);
+        assert!(said.clone().count() > 0);
+        assert!(
+            said.eq(document
+                .warnings
+                .iter()
+                .map(|_| doc::WarningCode::SourcePartIgnored as i32))
+        );
+        assert_eq!(document.pictures.len(), 1);
+        let cover = document
+            .source_meta
+            .as_ref()
+            .and_then(|meta| meta.cover.as_ref());
+        assert_eq!(
+            cover.map(|cover| cover.r#ref.as_str()),
+            Some("#/pictures/0")
+        );
+        document.warnings.clear();
+        assert_eq!(&document, common::documents(&whole)[0]);
+    }
+}
