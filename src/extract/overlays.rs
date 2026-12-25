@@ -55,27 +55,30 @@ pub(super) fn emit(
 ) -> Result<(), Abort> {
     // An overlay is held from its first chapter to its last. What is held has
     // been sent, so the cap bounds it too.
-    // The key is its path, which its cues are resolved against.
-    let last_use: HashMap<&str, usize> = links
+    // The key is its entry and the path its cues are resolved against: one
+    // entry may have two paths, and one path may reach two entries.
+    let key = |overlay: usize| {
+        let target = &resolved[overlay];
+        target.entry.map(|entry| (entry, target.path.as_str()))
+    };
+    let last_use: HashMap<(usize, &str), usize> = links
         .iter()
         .enumerate()
-        .map(|(at, (_, overlay))| (resolved[*overlay].path.as_str(), at))
+        .filter_map(|(at, (_, overlay))| Some((key(*overlay)?, at)))
         .collect();
-    let mut held: HashMap<&str, Overlay> = HashMap::new();
+    let mut held: HashMap<(usize, &str), Overlay> = HashMap::new();
     // How many paths of each entry are still to be read.
     let mut unread: HashMap<usize, usize> = HashMap::new();
-    for at in last_use.values() {
-        if let Some(entry) = resolved[links[*at].1].entry {
-            *unread.entry(entry).or_default() += 1;
-        }
+    for (entry, _) in last_use.keys() {
+        *unread.entry(*entry).or_default() += 1;
     }
     let mut room = MAX_CUE_BYTES;
     for (at, (position, overlay)) in links.iter().enumerate() {
-        let Some(entry) = resolved[*overlay].entry else {
+        let Some(overlay) = key(*overlay) else {
             continue;
         };
-        let path = resolved[*overlay].path.as_str();
-        let parsed = match held.remove(path) {
+        let (entry, path) = overlay;
+        let parsed = match held.remove(&overlay) {
             Some(parsed) => parsed,
             None => {
                 let left = unread.entry(entry).or_default();
@@ -100,8 +103,8 @@ pub(super) fn emit(
             room = left;
             sink.emit(event(&parsed, chapter))?;
         }
-        if last_use[path] > at {
-            held.insert(path, parsed);
+        if last_use[&overlay] > at {
+            held.insert(overlay, parsed);
         }
     }
     Ok(())
