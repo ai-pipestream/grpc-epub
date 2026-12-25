@@ -107,8 +107,7 @@ impl Sink {
     /// Whether anyone is still waiting for what the parse is doing.
     ///
     /// Called between chunks while an entry inflates, because one entry can be
-    /// the whole decompression budget, before an entry is parsed, and before
-    /// every event.
+    /// the whole decompression budget, and before every event.
     ///
     /// # Errors
     ///

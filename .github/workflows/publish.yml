@@ -147,6 +147,8 @@ jobs:
           name: digests-${{ matrix.arch }}
           path: ${{ runner.temp }}/digests/
           if-no-files-found: error
+          # A run that is started again puts its own in their place.
+          overwrite: true
           retention-days: 1
 
   publish:

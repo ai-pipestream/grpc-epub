@@ -98,11 +98,33 @@ impl Cutter {
         }
     }
 
-    /// Whether the client has taken every event sent so far.
-    fn all_taken(&self) -> bool {
+    /// How many messages the client has not taken yet.
+    fn unread(&self) -> usize {
         match &lock(&self.shared).state {
-            State::Open(events) => events.is_empty(),
-            State::Ended(_) => true,
+            State::Open(events) => events.len(),
+            State::Ended(_) => 0,
+        }
+    }
+
+    /// Wait until the client has gone. Nothing is ever sent; the error is the
+    /// news.
+    async fn gone(&mut self) {
+        if !self.open.is_terminated() {
+            let _ = (&mut self.open).await;
+        }
+    }
+
+    /// Wait until the client has taken the end of a failed call or has gone.
+    /// One that takes nothing for `stall` is left with `status` alone.
+    async fn wait_for_the_status(&mut self, status: Status, stall: Duration) {
+        loop {
+            let unread = self.unread();
+            if unread == 0 || tokio::time::timeout(stall, self.gone()).await.is_ok() {
+                return;
+            }
+            if self.unread() == unread {
+                return self.cut(status);
+            }
         }
     }
 
@@ -133,17 +155,19 @@ impl Cutter {
             }
         };
         let read_to_the_end = async {
-            if let (Some(status), Some(events)) = (status, &events) {
+            if let (Some(status), Some(sender)) = (status, &events) {
                 // A client that has gone needs no status. One that is there
                 // must get it, or a cut-off book would end like a whole one.
-                let sent = events.send(Err(status.clone()));
+                let sent = sender.send(Err(status.clone()));
                 if tokio::time::timeout(stall, sent).await.is_err() {
                     self.cut(status);
+                } else {
+                    drop(events.take());
+                    self.wait_for_the_status(status, stall).await;
                 }
             }
             drop(events.take());
-            // Nothing is ever sent; the error is the news.
-            let _ = (&mut self.open).await;
+            self.gone().await;
         };
         tokio::select! {
             biased;
@@ -151,7 +175,7 @@ impl Cutter {
                 // Every event is out, so only the end of the stream is
                 // missing, which comes with the last sender.
                 let sent = whole || events.is_none();
-                if !(sent && self.all_taken()) {
+                if !(sent && self.unread() == 0) {
                     self.cut(Status::deadline_exceeded(
                         "the call's deadline passed before the client had read the whole book",
                     ));
@@ -276,17 +300,44 @@ mod tests {
     /// Nothing else would end the wait for a client that stays and never reads.
     #[tokio::test(start_paused = true)]
     async fn a_failed_call_that_nobody_reads_keeps_only_its_status() {
-        let (tx, rx) = mpsc::channel(1);
+        // Without and with room for the status behind the event.
+        for room in [1, 4] {
+            let (tx, rx) = mpsc::channel(room);
+            let (mut stream, cutter) = outbox(rx);
+            tx.send(event()).await.expect("room for one event");
+            let failed = Status::internal("the parse failed");
+            let watch = tx.clone();
+            let begun = Instant::now();
+            let ending = tokio::spawn(cutter.see_out(tx, Some(failed), None, STALL));
+            tokio::time::timeout(2 * STALL, watch.closed())
+                .await
+                .expect("the event was kept");
+            assert_eq!(begun.elapsed(), STALL, "room for {room}");
+            let last = stream.next().await.expect("not a clean end");
+            assert_eq!(last.expect_err("the status").code(), Code::Internal);
+            assert!(stream.next().await.is_none());
+            drop(stream);
+            ending.await.expect("no panic");
+        }
+    }
+
+    /// The stall counts from the last event the client took.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_reader_of_a_failed_call_gets_every_event() {
+        let (tx, rx) = mpsc::channel(4);
         let (mut stream, cutter) = outbox(rx);
-        tx.send(event()).await.expect("room for one event");
+        for _ in 0..4 {
+            tx.send(event()).await.expect("room");
+        }
         let failed = Status::internal("the parse failed");
-        let watch = tx.clone();
-        let begun = Instant::now();
         let ending = tokio::spawn(cutter.see_out(tx, Some(failed), None, STALL));
-        watch.closed().await;
-        assert_eq!(begun.elapsed(), STALL, "the event was dropped then");
-        let last = stream.next().await.expect("not a clean end");
-        assert_eq!(last.expect_err("the status").code(), Code::Internal);
+        for at in 0..4 {
+            tokio::time::sleep(STALL * 9 / 10).await;
+            let next = stream.next().await.expect("more to come");
+            assert!(next.is_ok(), "event {at}");
+        }
+        tokio::time::sleep(STALL * 9 / 10).await;
+        assert!(stream.next().await.expect("not a clean end").is_err());
         assert!(stream.next().await.is_none());
         drop(stream);
         ending.await.expect("no panic");

@@ -65,6 +65,9 @@ pub use crate::sink::{Outcome, Sink};
 use crate::upload::Upload;
 use crate::{nav, smil};
 
+mod overlays;
+pub use overlays::MAX_CUE_BYTES;
+
 /// Archive path of the container document, fixed by the EPUB specification.
 const CONTAINER_PATH: &str = "META-INF/container.xml";
 
@@ -169,9 +172,6 @@ impl Preread {
         metrics: &Metrics,
         sink: &Sink,
     ) -> Result<Vec<u8>, Abort> {
-        // A kept overlay is parsed again for every chapter that names it, and
-        // one without cues sends nothing in between.
-        sink.check()?;
         match self.entries.remove(&entry) {
             Some(bytes) => Ok(bytes),
             None => read_at(archive, &entries[entry], limits, budget, metrics, sink),
@@ -775,6 +775,11 @@ fn parse(upload: &Upload, limits: &Effective, metrics: &Metrics, sink: &Sink) ->
     let mut preread = Preread::default();
     if limits.parse_navigation
         && let Some(source) = &navigation_source
+        && small_enough(
+            &entries[source.entry],
+            &resolved[source.position].path,
+            &mut warnings,
+        )
     {
         let target = &resolved[source.position];
         let bytes = preread.read(
@@ -827,94 +832,41 @@ fn parse(upload: &Upload, limits: &Effective, metrics: &Metrics, sink: &Sink) ->
         }
     }
 
-    let overlays = overlay_links(&resolved, &by_id);
+    let overlays = overlays::links(&resolved, &by_id);
     if limits.parse_media_overlays {
-        // The last pair each overlay serves, so one shared by several
-        // chapters is inflated once and held no longer than it is needed.
-        let last_use: HashMap<usize, usize> = overlays
-            .iter()
-            .enumerate()
-            .filter_map(|(at, (_, overlay))| resolved[*overlay].entry.map(|entry| (entry, at)))
-            .collect();
-        for (at, (position, overlay)) in overlays.iter().enumerate() {
-            let Some(entry) = resolved[*overlay].entry else {
-                continue;
-            };
-            let path = resolved[*overlay].path.clone();
-            let bytes = preread.read(
-                &mut archive,
-                &entries,
-                entry,
-                limits,
-                &mut budget,
-                metrics,
-                sink,
-            )?;
-            let parsed = smil::parse_overlay(&bytes, &path);
-            if will_emit.contains(&entry) || last_use[&entry] > at {
-                preread.keep(entry, bytes);
-            }
-            if parsed.is_empty() {
-                warnings.push(
-                    pb::ParseWarningCode::Metadata,
-                    &path,
-                    match &parsed.broken_at {
-                        Some(broken) => {
-                            format!("the media overlay broke before declaring any cue: {broken}")
-                        }
-                        None => {
-                            "the media overlay declared no cues this server could read".to_owned()
-                        }
-                    },
-                );
-                continue;
-            }
-            if let Some(broken) = &parsed.broken_at {
-                warnings.push(
-                    pb::ParseWarningCode::IncompleteStructure,
-                    &path,
-                    format!(
-                        "the media overlay stopped being readable part way through, so it \
-                         holds only the {} cues before the break: {broken}",
-                        parsed.cues.len()
-                    ),
-                );
-            }
-            if parsed.unreadable_clocks > 0 {
-                warnings.push(
-                    pb::ParseWarningCode::Metadata,
-                    &path,
-                    format!(
-                        "{} clip bounds in the media overlay are not SMIL clock values; those \
-                         cues carry no start or end time rather than a zero one",
-                        parsed.unreadable_clocks
-                    ),
-                );
-            }
-            sink.emit(pb::parse_epub_response::Event::MediaOverlay(
-                pb::MediaOverlay {
-                    source_href: parsed.source_href.clone(),
-                    chapter_href: resolved[*position].path.clone(),
-                    cues: parsed
-                        .cues
-                        .iter()
-                        .map(|cue| pb::MediaOverlayCue {
-                            text_href: cue.text_href.clone(),
-                            audio_href: cue.audio_href.clone(),
-                            start_time: cue.start_time,
-                            end_time: cue.end_time,
-                            identifier: cue.identifier.clone(),
-                        })
-                        .collect(),
-                },
-            ))?;
-        }
+        overlays::emit(
+            &overlays,
+            &resolved,
+            |entry, warnings| {
+                let path = &entries[entry].name;
+                if !small_enough(&entries[entry], path, warnings) {
+                    return Ok(smil::Overlay::default());
+                }
+                let bytes = preread.read(
+                    &mut archive,
+                    &entries,
+                    entry,
+                    limits,
+                    &mut budget,
+                    metrics,
+                    sink,
+                )?;
+                let parsed = smil::parse_overlay(&bytes, path);
+                if will_emit.contains(&entry) {
+                    preread.keep(entry, bytes);
+                }
+                overlays::report(&parsed, path, warnings);
+                Ok(parsed)
+            },
+            &mut warnings,
+            sink,
+        )?;
     }
     let overlay_href = |position: usize| -> String {
+        // In manifest order, one for each owner at most.
         overlays
-            .iter()
-            .find(|(owner, _)| *owner == position)
-            .map(|(_, overlay)| resolved[*overlay].path.clone())
+            .binary_search_by_key(&position, |(owner, _)| *owner)
+            .map(|at| resolved[overlays[at].1].path.clone())
             .unwrap_or_default()
     };
 
@@ -1162,24 +1114,23 @@ fn navigation_source(
     })
 }
 
-/// Every `(narrated item, its overlay)` pair the manifest declares.
-///
-/// Both halves are manifest positions. The `media-overlay` attribute names an
-/// item `id`, so an attribute pointing at nothing yields no pair rather than a
-/// dangling one.
-fn overlay_links(resolved: &[Resolved<'_>], by_id: &HashMap<&str, usize>) -> Vec<(usize, usize)> {
-    resolved
-        .iter()
-        .enumerate()
-        .filter_map(|(position, target)| {
-            let overlay = *by_id.get(target.item.media_overlay.as_str())?;
-            // An overlay whose href is no archive path has no path to report.
-            resolved[overlay]
-                .unusable
-                .is_none()
-                .then_some((position, overlay))
-        })
-        .collect()
+/// Whether a navigation document or a media overlay is small enough to be
+/// parsed. One that is not is reported, and goes out as a resource like any
+/// other.
+fn small_enough(entry: &EntryInfo, path: &str, warnings: &mut Warnings) -> bool {
+    let fits = entry.declared_size <= archive::MAX_PACKAGE_DOCUMENT_BYTES;
+    if !fits {
+        warnings.push(
+            pb::ParseWarningCode::Metadata,
+            path,
+            format!(
+                "it is {} bytes, and one over {} is not read for its entries or cues",
+                entry.declared_size,
+                archive::MAX_PACKAGE_DOCUMENT_BYTES
+            ),
+        );
+    }
+    fits
 }
 
 /// The display names of a list of credited contributors.

@@ -8,8 +8,11 @@
 mod common;
 
 use grpc_epub::archive::MAX_PACKAGE_DOCUMENT_BYTES;
-use grpc_epub::limits::DEFAULT_MAX_ENTRIES;
+use grpc_epub::extract::{self, MAX_CUE_BYTES, Outcome, Sink};
+use grpc_epub::limits::{DEFAULT_MAX_ENTRIES, Effective, Limits};
+use grpc_epub::metrics::Metrics;
 use grpc_epub::proto::v1 as pb;
+use grpc_epub::upload::Upload;
 use prost::Message as _;
 use tonic::Code;
 
@@ -197,4 +200,164 @@ async fn too_many_directory_records_end_the_upload() {
         forged.len() as u64
     );
     drop(tx);
+}
+
+/// Exactly as many as the README allows, on a server whose cap is raised.
+#[tokio::test]
+async fn a_raised_entry_cap_allows_a_longer_manifest() {
+    let harness = common::start_with(Limits {
+        max_entries: DEFAULT_MAX_ENTRIES + 5,
+        ..Limits::default()
+    })
+    .await;
+    let events = harness
+        .parse_ok(&book(&many(ITEMS + 10 - 2, missing_item), "", ""))
+        .await;
+    assert_eq!(
+        common::status(&events).resources_skipped as usize,
+        ITEMS + 10 - 2
+    );
+    let over = book(&many(ITEMS + 10 - 1, missing_item), "", "");
+    refused(&harness, &over, "20010 manifest items").await;
+}
+
+/// The archive may hold exactly `max_entries` files.
+#[tokio::test]
+async fn an_archive_of_exactly_the_entry_cap_is_read() {
+    let archive = book("", "", "");
+    let entries = 4;
+    for (max_entries, fits) in [(entries, true), (entries - 1, false)] {
+        let harness = common::start_with(Limits {
+            max_entries,
+            ..Limits::default()
+        })
+        .await;
+        let parsed = harness.parse(&archive, pb::ParseOptions::default()).await;
+        assert_eq!(parsed.is_ok(), fits, "{max_entries}");
+    }
+}
+
+/// One overlay named by many chapters: every chapter gets its cues until they
+/// take too much memory, whether by their text or by their number.
+#[test]
+fn the_cues_of_a_book_take_only_so_much_memory() {
+    const OWNERS: usize = 400;
+    let owners = many(OWNERS, |at| {
+        format!(
+            "<item id=\"o{at}\" href=\"text/chap1.xhtml\" media-type=\"image/png\" media-overlay=\"ov\"/>"
+        )
+    });
+    let one_long = format!(
+        "<par id=\"{}\"><text src=\"a\"/></par>",
+        "x".repeat(3 << 20)
+    );
+    let limits = Effective {
+        parse_media_overlays: true,
+        ..Effective::default()
+    };
+    for cues in [one_long, "<par><text src=\"a\"/></par>".repeat(19_999)] {
+        let manifest = owners.clone()
+            + "<item id=\"ov\" href=\"ov.smil\" media-type=\"application/smil+xml\"/>";
+        let opf = common::package(
+            &format!(
+                "<item id=\"c\" href=\"text/chap1.xhtml\" media-type=\"application/xhtml+xml\"/>{manifest}"
+            ),
+            "<itemref idref=\"c\"/>",
+        );
+        let archive = common::shell()
+            .add_stored(common::OPF_PATH, opf)
+            .add(common::CHAP1, common::chapter_xhtml("One", "Text"))
+            .add_stored("OEBPS/ov.smil", format!("<smil><body>{cues}</body></smil>"))
+            .build();
+        // Room for every event, so none of them has to wait.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(OWNERS + 10);
+        let sink = Sink::new(tx, std::time::Duration::from_secs(60), None);
+        let outcome = extract::run(&Upload::whole(&archive), &limits, &Metrics::new(), &sink);
+        assert!(matches!(outcome, Outcome::Complete), "{outcome:?}");
+        drop(sink);
+        let mut events = Vec::new();
+        while let Some(message) = rx.blocking_recv() {
+            events.push(message.expect("no error").event.expect("an event"));
+        }
+        let overlays = common::overlays(&events);
+        let sent = overlays.len();
+        let bytes: usize = overlays
+            .iter()
+            .flat_map(|overlay| &overlay.cues)
+            .map(|cue| size_of_val(cue) + cue.text_href.len() + cue.identifier.len())
+            .sum();
+        let status = common::status(&events);
+        assert!(sent > 0, "{status:?}");
+        assert!(bytes <= MAX_CUE_BYTES, "{bytes}");
+        assert!(bytes + bytes / sent + 100_000 > MAX_CUE_BYTES, "{bytes}");
+        let left_out: Vec<_> = status
+            .warnings
+            .iter()
+            .filter(|warning| warning.code() == pb::ParseWarningCode::IncompleteStructure)
+            .collect();
+        assert_eq!(left_out.len(), 1, "{left_out:?}");
+        assert_eq!(left_out[0].href, "OEBPS/ov.smil");
+        let count = format!("last {} media overlays", OWNERS - sent);
+        assert!(left_out[0].message.contains(&count), "{left_out:?}");
+    }
+}
+
+/// A navigation document or an overlay over the cap costs the book its
+/// outline or its cues, and nothing else.
+#[tokio::test]
+async fn an_oversized_navigation_document_or_overlay_is_left_unread() {
+    let cap = usize::try_from(MAX_PACKAGE_DOCUMENT_BYTES).expect("it fits");
+    let padded = |document: &str, size: usize| {
+        format!("{document}<!--{}-->", " ".repeat(size - document.len() - 7))
+    };
+    let manifest = "\
+        <item id=\"c\" href=\"text/chap1.xhtml\" media-type=\"application/xhtml+xml\" media-overlay=\"ov\"/>\
+        <item id=\"t\" href=\"toc.ncx\" media-type=\"application/x-dtbncx+xml\"/>\
+        <item id=\"ov\" href=\"overlays/chap1.smil\" media-type=\"application/smil+xml\"/>";
+    let opf = common::package(manifest, "<itemref idref=\"c\"/>").replacen(
+        "<spine",
+        "<spine toc=\"t\"",
+        1,
+    );
+    for (size, read) in [(cap, 1), (cap + 1, 0)] {
+        let archive = common::shell()
+            .add_stored(common::OPF_PATH, opf.clone())
+            .add(common::CHAP1, common::chapter_xhtml("One", "Text"))
+            .add_stored("OEBPS/toc.ncx", padded(&common::ncx_xml(), size))
+            .add_stored(common::OVERLAY, padded(&common::smil_xml(), size))
+            .build();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(100);
+        let limits = Effective {
+            parse_media_overlays: true,
+            parse_navigation: true,
+            ..Effective::default()
+        };
+        let sink = Sink::new(tx, std::time::Duration::from_secs(60), None);
+        let outcome = extract::run(&Upload::whole(&archive), &limits, &Metrics::new(), &sink);
+        assert!(matches!(outcome, Outcome::Complete), "{outcome:?}");
+        drop(sink);
+        let mut events = Vec::new();
+        while let Some(message) = rx.recv().await {
+            events.push(message.expect("no error").event.expect("an event"));
+        }
+        assert_eq!(common::overlays(&events).len(), read, "{size}");
+        assert_eq!(
+            usize::from(common::navigation(&events).is_some()),
+            read,
+            "{size}"
+        );
+        assert_eq!(common::chapters(&events).len(), 1, "{size}");
+        let unread: Vec<&str> = common::status(&events)
+            .warnings
+            .iter()
+            .filter(|warning| warning.message.contains("16777217 bytes"))
+            .map(|warning| warning.href.as_str())
+            .collect();
+        let expected: &[&str] = if read == 0 {
+            &["OEBPS/toc.ncx", common::OVERLAY]
+        } else {
+            &[]
+        };
+        assert_eq!(unread, expected);
+    }
 }
