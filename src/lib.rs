@@ -49,6 +49,7 @@ pub mod extract;
 pub mod href;
 pub mod limits;
 pub mod metrics;
+pub mod metrics_http;
 pub mod nav;
 pub mod opf;
 pub mod outbox;

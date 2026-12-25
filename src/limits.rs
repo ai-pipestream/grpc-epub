@@ -11,6 +11,8 @@
 //! never for more, so an operator's sizing decision cannot be argued away from
 //! the wire.
 
+use std::time::Duration;
+
 use crate::proto::v1 as pb;
 
 /// One mebibyte, the unit every size option on the wire is expressed in.
@@ -246,17 +248,26 @@ impl Limits {
             emit_document: options.emit_document,
             parse_navigation: options.parse_navigation.unwrap_or(true),
             parse_media_overlays: options.parse_media_overlays.unwrap_or(false),
+            max_resource_bytes: match options.max_resource_bytes {
+                0 => u64::MAX,
+                n => n,
+            },
         }
     }
 
-    /// Render these limits for `GetServiceInfo`.
+    /// Render these limits for `GetServiceInfo`, with the two timeouts of the
+    /// service, which are no size limits and not kept here.
     #[must_use]
-    pub fn to_proto(self) -> pb::ServerLimits {
+    pub fn to_proto(self, idle_timeout: Duration, upload_timeout: Duration) -> pb::ServerLimits {
         /// Bytes back to the MiB the wire speaks, rounding down but never to
         /// zero: a sub-MiB ceiling is unusual but reporting it as "unlimited"
         /// would be a lie.
         fn mib(bytes: u64) -> u32 {
             u32::try_from((bytes / MIB).max(1)).unwrap_or(u32::MAX)
+        }
+
+        fn millis(timeout: Duration) -> u64 {
+            u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)
         }
 
         pb::ServerLimits {
@@ -268,6 +279,8 @@ impl Limits {
             max_chunk_bytes: self.max_chunk_bytes,
             max_concurrent_parses: u32::try_from(self.max_concurrent_parses).unwrap_or(u32::MAX),
             max_buffered_upload_mib: mib(self.max_buffered_upload_bytes),
+            idle_timeout_ms: millis(idle_timeout),
+            upload_timeout_ms: millis(upload_timeout),
         }
     }
 }
@@ -305,6 +318,8 @@ pub struct Effective {
     /// Off unless asked for: overlays are one file per chapter and none of
     /// them is inflated otherwise.
     pub parse_media_overlays: bool,
+    /// Largest inflated size of a resource that is emitted.
+    pub max_resource_bytes: u64,
 }
 
 impl Effective {
@@ -397,7 +412,9 @@ mod tests {
             limits.max_document_bytes * limits.max_concurrent_parses as u64
         );
         assert_eq!(
-            limits.to_proto().max_buffered_upload_mib,
+            limits
+                .to_proto(Duration::ZERO, Duration::ZERO)
+                .max_buffered_upload_mib,
             DEFAULT_MAX_BUFFERED_UPLOAD_MIB
         );
     }

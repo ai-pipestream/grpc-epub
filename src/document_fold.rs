@@ -21,8 +21,8 @@
 //! - one `GROUP_LABEL_CHAPTER` group per spine item, in spine order, **with no
 //!   children**, except that a spine item which is itself an image holds its
 //!   picture;
-//! - one `PictureItem` per emitted image resource, pointing at the bytes
-//!   rather than carrying them.
+//! - one `PictureItem` per image resource, pointing at the bytes rather than
+//!   carrying them, also when the call's size limit left the bytes out.
 //!
 //! The chapter groups are empty on purpose. Chapter XHTML is never parsed
 //! here — that is the HTML collector's job, and this service exists precisely
@@ -87,8 +87,8 @@ pub const SCHEMA_NAME: &str = "docling_document_v2";
 /// so image bytes never go inside it — not even the cover. `epub:` plus the
 /// resolved archive path is a **pointer into this call's own typed stream**:
 /// the `resource` event with that `href` carries the bytes, or the `chapter`
-/// event for a spine item that is itself an image. It is not a registered URI
-/// scheme and nothing dereferences it over a network.
+/// event for a spine item that is itself an image; no event does for an image
+/// over `max_resource_bytes`. Nothing dereferences it over a network.
 pub const URI_SCHEME: &str = "epub:";
 
 /// JSON Pointer of the body group, the parent of everything this fold makes.
@@ -492,7 +492,7 @@ impl DocumentFold {
             ..doc::GroupItem::default()
         });
         self.link_child(BODY_REF, &self_ref);
-        // A spine item that is itself an image, with no XHTML fallback (a
+        // A spine item that is itself an image, with no markup fallback (a
         // comic page), has no markup for the HTML collector to fill the group
         // with. The image is the chapter, so its picture goes in the group,
         // pointing at the bytes on this same `chapter` event.
@@ -903,16 +903,16 @@ fn non_empty(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
-/// The fleet code a wire warning code stands for: what a consumer of the
-/// Document can rely on when it sees one.
+/// The fleet code a consumer of the Document sees for a wire warning code.
 const fn fleet_warning_code(code: pb::ParseWarningCode) -> doc::WarningCode {
     match code {
         pb::ParseWarningCode::Unspecified => doc::WarningCode::Unspecified,
-        // Left out by rule: an excluded kind, a nested archive, an
-        // obfuscated resource, an entry whose name is not a usable path.
+        // Left out by rule: an excluded kind, a nested archive, an obfuscated
+        // or too large resource, an entry whose name is not a usable path.
         pb::ParseWarningCode::ResourceKindExcluded
         | pb::ParseWarningCode::NestedArchive
         | pb::ParseWarningCode::ObfuscatedResource
+        | pb::ParseWarningCode::ResourceTooLarge
         | pb::ParseWarningCode::UnusableEntryName => doc::WarningCode::SourcePartIgnored,
         pb::ParseWarningCode::MissingManifestEntry => doc::WarningCode::SourceReferenceUnresolved,
         pb::ParseWarningCode::Metadata => doc::WarningCode::SourceMetadataUnreadable,
@@ -2230,7 +2230,7 @@ mod tests {
 
     #[test]
     fn every_wire_warning_code_has_a_fleet_code() {
-        for code in 1..=7 {
+        for code in 1..=8 {
             let wire = pb::ParseWarningCode::try_from(code).expect("a declared wire code");
             assert_ne!(
                 fleet_warning_code(wire),
@@ -2239,7 +2239,7 @@ mod tests {
             );
         }
         assert!(
-            pb::ParseWarningCode::try_from(8).is_err(),
+            pb::ParseWarningCode::try_from(9).is_err(),
             "a new wire code needs a fleet mapping here"
         );
     }

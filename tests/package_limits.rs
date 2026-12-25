@@ -288,7 +288,13 @@ fn the_cues_of_a_book_take_only_so_much_memory() {
         // Room for every event, so none of them has to wait.
         let (tx, mut rx) = tokio::sync::mpsc::channel(OWNERS + 10);
         let sink = Sink::new(tx, std::time::Duration::from_secs(60), None);
-        let outcome = extract::run(&Upload::whole(&archive), &limits, &Metrics::new(), &sink);
+        let outcome = extract::run(
+            &Upload::whole(&archive),
+            &limits,
+            &Metrics::new(),
+            &sink,
+            std::time::Instant::now(),
+        );
         assert!(matches!(outcome, Outcome::Complete), "{outcome:?}");
         drop(sink);
         let mut events = Vec::new();
@@ -351,7 +357,13 @@ async fn an_oversized_navigation_document_or_overlay_is_left_unread() {
             ..Effective::default()
         };
         let sink = Sink::new(tx, std::time::Duration::from_secs(60), None);
-        let outcome = extract::run(&Upload::whole(&archive), &limits, &Metrics::new(), &sink);
+        let outcome = extract::run(
+            &Upload::whole(&archive),
+            &limits,
+            &Metrics::new(),
+            &sink,
+            std::time::Instant::now(),
+        );
         assert!(matches!(outcome, Outcome::Complete), "{outcome:?}");
         drop(sink);
         let mut events = Vec::new();

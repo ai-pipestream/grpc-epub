@@ -37,9 +37,9 @@
 //! [`crate::outbox`].
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use tokio::sync::{OwnedSemaphorePermit, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, TryAcquireError, mpsc};
 use tonic::service::InterceptorLayer;
 use tonic::transport::Server;
 use tonic::{Request, Response, Status, Streaming};
@@ -61,8 +61,6 @@ use crate::upload::Upload;
 /// and the tests both start from here, so that neither can leave that out.
 pub fn server(window: u32) -> Server<Stack<InterceptorLayer<NoteArrival>, Identity>> {
     Server::builder()
-        .tcp_nodelay(true)
-        .tcp_keepalive(Some(Duration::from_secs(60)))
         .http2_keepalive_interval(Some(Duration::from_secs(30)))
         .http2_keepalive_timeout(Some(Duration::from_secs(10)))
         .initial_stream_window_size(window)
@@ -243,7 +241,7 @@ impl pb::epub_parse_service_server::EpubParseService for EpubGrpc {
     ) -> Result<Response<Self::ParseEpubStream>, Status> {
         let deadline = CallDeadline::of(&request)?;
         let mut inbound = request.into_inner();
-        let clock = UploadClock::start(self.idle_timeout, self.upload_timeout);
+        let clock = UploadClock::start(self.idle_timeout, self.upload_timeout, &self.metrics);
 
         // Options first, so every way the request can be rejected outright is
         // resolved before the response stream opens. Once it is open, only the
@@ -280,17 +278,12 @@ impl pb::epub_parse_service_server::EpubParseService for EpubGrpc {
 
         // Acquired before the upload is handed to a thread, so the slots
         // count calls that are actually inflating.
-        let slots = Arc::clone(&self.parse_slots);
         let permit = deadline
-            .bound("while the call waited for a parse slot", async {
-                slots
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| Status::unavailable("the server is shutting down"))
-            })
+            .bound("while the call waited for a parse slot", self.parse_slot())
             .await?;
 
         self.metrics.parse_started();
+        let started = Instant::now();
         let metrics = Arc::clone(&self.metrics);
         let (tx, rx) = mpsc::channel(OUTBOUND_BUFFER);
         let supervisor = tx.clone();
@@ -305,16 +298,18 @@ impl pb::epub_parse_service_server::EpubParseService for EpubGrpc {
 
         let handle = tokio::task::spawn_blocking(move || {
             let sink = Sink::new(tx, stall, fold).with_deadline(deadline.at());
-            extract::run(&upload, &effective, &metrics, &sink)
+            extract::run(&upload, &effective, &metrics, &sink, started)
         });
 
         let metrics = Arc::clone(&self.metrics);
         tokio::spawn(async move {
+            let parsed = handle.await;
+            metrics.parse_ended(started.elapsed());
             // A panic drops the parser's sender, and without this the stream
             // would end *successfully* with whatever had been delivered — a
             // truncated book indistinguishable from a short one. The
             // supervisor's own sender is what makes the difference reportable.
-            let status = match handle.await {
+            let status = match parsed {
                 Ok(Outcome::Complete) => {
                     metrics.parse_succeeded();
                     None
@@ -326,6 +321,7 @@ impl pb::epub_parse_service_server::EpubParseService for EpubGrpc {
                 Ok(Outcome::Stalled(status)) => {
                     // Its events are dropped, and so are the slot and the
                     // upload, which nothing after this needs.
+                    metrics.consumer_stalled();
                     metrics.parse_failed();
                     return cutter.cut(*status);
                 }
@@ -359,7 +355,7 @@ impl pb::epub_parse_service_server::EpubParseService for EpubGrpc {
         Ok(Response::new(pb::GetServiceInfoResponse {
             name: "grpc-epub".to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
-            limits: Some(self.limits.to_proto()),
+            limits: Some(self.limits.to_proto(self.idle_timeout, self.upload_timeout)),
             features: vec![
                 "diskless".to_owned(),
                 "spine-stream".to_owned(),
@@ -389,6 +385,20 @@ impl pb::epub_parse_service_server::EpubParseService for EpubGrpc {
 }
 
 impl EpubGrpc {
+    /// Take a parse slot, and count the call when it has to wait for one.
+    async fn parse_slot(&self) -> Result<OwnedSemaphorePermit, Status> {
+        let slots = Arc::clone(&self.parse_slots);
+        // A free slot is never one that an earlier call waits for: the
+        // semaphore hands those over itself.
+        match Arc::clone(&slots).try_acquire_owned() {
+            Ok(permit) => return Ok(permit),
+            Err(TryAcquireError::NoPermits) => {}
+            Err(TryAcquireError::Closed) => return Err(shutting_down()),
+        }
+        let _wait = self.metrics.slot_wait();
+        slots.acquire_owned().await.map_err(|_| shutting_down())
+    }
+
     /// Drain the request stream into one buffer, enforcing the upload cap and
     /// the process-wide upload budget.
     ///
@@ -405,7 +415,7 @@ impl EpubGrpc {
     async fn receive(
         &self,
         inbound: &mut Streaming<pb::ParseEpubRequest>,
-        clock: &UploadClock,
+        clock: &UploadClock<'_>,
         effective: &Effective,
     ) -> Result<(Upload, Option<OwnedSemaphorePermit>), Status> {
         let max_document_bytes = effective.max_document_bytes;
@@ -448,7 +458,8 @@ impl EpubGrpc {
                 let target = if self.reserve_upload(&mut held, doubled).is_ok() {
                     doubled
                 } else {
-                    self.reserve_upload(&mut held, needed)?;
+                    self.reserve_upload(&mut held, needed)
+                        .inspect_err(|_| self.metrics.upload_rejected())?;
                     needed
                 };
                 upload.grow_to(target);
@@ -508,23 +519,25 @@ impl EpubGrpc {
 }
 
 /// The two clocks one call's upload runs against.
-#[derive(Clone, Copy, Debug)]
-struct UploadClock {
+struct UploadClock<'a> {
     /// Longest wait for any one frame.
     idle: Duration,
     /// Longest the whole upload may take, for the message.
     total: Duration,
     /// When the whole upload must be in.
     deadline: tokio::time::Instant,
+    /// Counts the uploads that ran out of time.
+    metrics: &'a Metrics,
 }
 
-impl UploadClock {
+impl<'a> UploadClock<'a> {
     /// Start both clocks now, at the call's first frame.
-    fn start(idle: Duration, total: Duration) -> Self {
+    fn start(idle: Duration, total: Duration, metrics: &'a Metrics) -> Self {
         Self {
             idle,
             total,
             deadline: after(total),
+            metrics,
         }
     }
 
@@ -544,6 +557,7 @@ impl UploadClock {
             tokio::time::timeout_at(idle_at, inbound.message())
                 .await
                 .map_err(|_| {
+                    self.metrics.upload_timed_out();
                     Status::deadline_exceeded(format!(
                         "no request frame arrived for {} ms; an idle stream may not hold server \
                          memory",
@@ -554,6 +568,7 @@ impl UploadClock {
             tokio::time::timeout_at(self.deadline, inbound.message())
                 .await
                 .map_err(|_| {
+                    self.metrics.upload_timed_out();
                     Status::deadline_exceeded(format!(
                         "the upload was not complete within {} ms; send the book faster or raise \
                          the server's upload timeout",
@@ -562,6 +577,10 @@ impl UploadClock {
                 })?
         }
     }
+}
+
+fn shutting_down() -> Status {
+    Status::unavailable("the server is shutting down")
 }
 
 /// The instant `wait` from now, or [`FOREVER`] from now if that overflows.

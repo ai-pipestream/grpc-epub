@@ -10,13 +10,17 @@
 //! table. Sizing knobs live here, safety limits live in
 //! [`grpc_epub::limits`].
 
+use std::env::VarError;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use grpc_epub::limits::Limits;
 use grpc_epub::metrics::{self, Metrics};
+use grpc_epub::metrics_http;
 use grpc_epub::proto::{self, v1 as pb};
 use grpc_epub::service::EpubGrpc;
+use tonic::transport::server::TcpIncoming;
 
 /// Default listen address when `GRPC_EPUB_ADDR` is not set.
 const DEFAULT_ADDR: &str = "0.0.0.0:50064";
@@ -72,6 +76,27 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         ),
     );
 
+    // Bound before anything is served: an address that cannot be used stops
+    // the server, as the one of the service does.
+    let metrics_addr: Option<SocketAddr> = match std::env::var("GRPC_EPUB_METRICS_ADDR") {
+        Ok(addr) if !addr.is_empty() => Some(
+            addr.parse()
+                .map_err(|error| format!("GRPC_EPUB_METRICS_ADDR={addr}: {error}"))?,
+        ),
+        Ok(_) | Err(VarError::NotPresent) => None,
+        Err(error) => return Err(format!("GRPC_EPUB_METRICS_ADDR: {error}").into()),
+    };
+    if let Some(addr) = metrics_addr {
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|error| format!("GRPC_EPUB_METRICS_ADDR={addr}: {error}"))?;
+        eprintln!(
+            "grpc-epub metrics at http://{}/metrics",
+            listener.local_addr()?
+        );
+        tokio::spawn(metrics_http::serve(listener, Arc::downgrade(&counters)));
+    }
+
     // Zero means "not set", as it does for every limit: an idle stream with
     // no bound is the failure the timeout exists to prevent.
     let idle_timeout = match env_usize("GRPC_EPUB_IDLE_TIMEOUT_SECONDS", 0)? {
@@ -120,10 +145,17 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     )?)
     .unwrap_or(DEFAULT_WINDOW_BYTES);
 
+    // Bound before the line below, which is what a script waits for. The
+    // server's own options for a connection hold only for a port it binds.
+    let incoming = TcpIncoming::bind(addr)?
+        .with_nodelay(Some(true))
+        .with_keepalive(Some(Duration::from_secs(60)));
+
     eprintln!(
-        "grpc-epub listening on {addr} (http2 window {window} bytes, \
+        "grpc-epub listening on {} (http2 window {window} bytes, \
          max upload {} MiB, max inflated {} MiB, max entries {}, \
          idle timeout {} s, upload timeout {} s)",
+        incoming.local_addr()?,
         limits.max_document_bytes / grpc_epub::limits::MIB,
         limits.max_uncompressed_bytes / grpc_epub::limits::MIB,
         limits.max_entries,
@@ -135,7 +167,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .add_service(health_service)
         .add_service(reflection)
         .add_service(epub)
-        .serve_with_shutdown(addr, shutdown_signal())
+        .serve_with_incoming_shutdown(incoming, shutdown_signal())
         .await?;
 
     println!("{}", counters.snapshot());

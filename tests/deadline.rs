@@ -126,6 +126,7 @@ fn an_entry_stops_inflating_once_the_client_has_gone() {
         &Effective::default(),
         &metrics,
         &sink,
+        std::time::Instant::now(),
     );
     assert!(matches!(outcome, Outcome::Abandoned), "{outcome:?}");
     let read = metrics.snapshot().bytes_inflated;
@@ -137,8 +138,15 @@ fn an_entry_stops_inflating_once_the_client_has_gone() {
 #[test]
 fn a_broken_book_is_no_answer_after_the_call_has_ended() {
     let metrics = Metrics::new();
-    let broken =
-        |sink: &Sink| extract::run(&Upload::default(), &Effective::default(), &metrics, sink);
+    let broken = |sink: &Sink| {
+        extract::run(
+            &Upload::default(),
+            &Effective::default(),
+            &metrics,
+            sink,
+            std::time::Instant::now(),
+        )
+    };
     let (tx, rx) = mpsc::channel(1);
     let sink = Sink::new(tx, PATIENCE, None);
     let outcome = broken(&sink);
@@ -168,6 +176,7 @@ fn an_entry_stops_inflating_once_the_deadline_has_passed() {
         &Effective::default(),
         &metrics,
         &sink,
+        std::time::Instant::now(),
     );
     let Outcome::Failed(status) = outcome else {
         panic!("a passed deadline fails the call, got {outcome:?}");
@@ -212,7 +221,9 @@ fn interrupted_while_inflating(
             .with_deadline(deadline(f64::from(attempt) / 60.0).map(|left| Instant::now() + left));
         let outcome = std::thread::scope(|scope| {
             let (book, limits, metrics) = (&book, &limits, &metrics);
-            let parse = scope.spawn(move || extract::run(book, limits, metrics, &sink));
+            let parse = scope.spawn(move || {
+                extract::run(book, limits, metrics, &sink, std::time::Instant::now())
+            });
             let _still_there = client(metrics, rx);
             parse.join().expect("no panic")
         });
@@ -250,6 +261,7 @@ fn an_entry_stops_inflating_when_the_deadline_passes() {
         &limits,
         &Metrics::new(),
         &Sink::new(tx, PATIENCE, None),
+        std::time::Instant::now(),
     );
     let whole = start.elapsed();
     let outcome = interrupted_while_inflating(|part| Some(whole.mul_f64(part)), |_, rx| Some(rx));
@@ -302,7 +314,13 @@ fn a_shared_overlay_is_parsed_once() {
     };
     let in_time = Instant::now() + Duration::from_secs(20);
     let sink = Sink::new(tx, PATIENCE, None).with_deadline(Some(in_time));
-    let outcome = extract::run(&Upload::whole(&book), &limits, &metrics, &sink);
+    let outcome = extract::run(
+        &Upload::whole(&book),
+        &limits,
+        &metrics,
+        &sink,
+        std::time::Instant::now(),
+    );
     assert!(matches!(outcome, Outcome::Complete), "{outcome:?}");
 }
 
@@ -344,7 +362,13 @@ fn an_overlay_with_many_paths_stops_being_parsed_at_the_deadline() {
     };
     let start = Instant::now();
     let sink = Sink::new(tx, PATIENCE, None).with_deadline(Some(start + Duration::from_secs(1)));
-    let outcome = extract::run(&Upload::whole(&book), &limits, &metrics, &sink);
+    let outcome = extract::run(
+        &Upload::whole(&book),
+        &limits,
+        &metrics,
+        &sink,
+        std::time::Instant::now(),
+    );
     let took = start.elapsed();
     let Outcome::Failed(status) = outcome else {
         panic!("the deadline passed, got {outcome:?}");
@@ -548,6 +572,7 @@ async fn a_client_that_stops_reading_is_told_that_its_call_ended() {
         now.parses_failed > 0
     })
     .await;
+    assert_eq!(harness.metrics.snapshot().consumer_stalls, 1);
     let mut chapters = 0;
     let status = loop {
         match stream.message().await {

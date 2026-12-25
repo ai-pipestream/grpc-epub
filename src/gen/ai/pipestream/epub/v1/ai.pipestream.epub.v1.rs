@@ -99,6 +99,23 @@ pub struct ParseOptions {
     /// on `Chapter.media_overlay_href`.
     #[prost(bool, optional, tag="10")]
     pub parse_media_overlays: ::core::option::Option<bool>,
+    /// Largest resource, in bytes of its inflated size, that is sent as a
+    /// `resource` event. Zero means no such limit.
+    ///
+    /// A larger one that the include options selected is not inflated. It is
+    /// counted in `ParseStatus.resources_skipped` and named by a
+    /// RESOURCE_TOO_LARGE warning, as long as `ParseStatus.warnings` has room for
+    /// it. The `document` event still has the picture of an image that was left
+    /// out this way. For a client that would throw a large image away: without
+    /// this its bytes are inflated, charged to `max_uncompressed_mib` and sent
+    /// first.
+    ///
+    /// Chapters are not affected, nor is an image that is a spine item and its own
+    /// chapter. One that is read through a markup fallback, see
+    /// `Chapter.primary_href`, is a resource like any other. Neither is reading
+    /// the navigation document and the media overlays for their events.
+    #[prost(uint64, tag="11")]
+    pub max_resource_bytes: u64,
 }
 /// DublinCoreIdentifier is one `dc:identifier` from the OPF metadata.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -306,15 +323,16 @@ pub struct Chapter {
     /// chapter is that item's manifest fallback instead. Empty when the chapter
     /// is the spine item itself, which is the normal case.
     ///
-    /// A spine item that is not XHTML or HTML (an image page of a comic or
-    /// fixed-layout book, a DTBook file) is replaced by the first XHTML or HTML
+    /// Markup here is `application/xhtml+xml`, `text/html` or the older
+    /// `text/x-oeb1-document`. A spine item that is not markup (an image page of a
+    /// comic or fixed-layout book, a DTBook file) is replaced by the first markup
     /// item in its `fallback` chain that the archive holds, because that is what
     /// the HTML collector reads. `href`, `media_type`, `content` and `properties`
     /// then describe the fallback, `idref` still names the spine item, and the
     /// spine item's own bytes go out as an ordinary `resource` event when the
-    /// include options select its kind, so the fallback's references to it
-    /// resolve. A spine item with no such fallback is the chapter itself,
-    /// whatever its media type.
+    /// include options select its kind and `ParseOptions.max_resource_bytes`
+    /// allows its size, so the fallback's references to it resolve. A spine item
+    /// with no such fallback is the chapter itself, whatever its media type.
     #[prost(string, tag="9")]
     pub primary_href: ::prost::alloc::string::String,
 }
@@ -470,8 +488,8 @@ pub struct ParseStatus {
     /// How many `resource` events were emitted.
     #[prost(uint32, tag="2")]
     pub resources_emitted: u32,
-    /// How many manifest resources were skipped, whether by the include options
-    /// or because the archive did not contain them.
+    /// How many manifest resources were skipped, whether by the include options,
+    /// by `max_resource_bytes` or because the archive did not contain them.
     #[prost(uint32, tag="3")]
     pub resources_skipped: u32,
     /// Total bytes inflated during this call, across chapters and resources.
@@ -539,6 +557,16 @@ pub struct ServerLimits {
     /// progress have finished.
     #[prost(uint32, tag="8")]
     pub max_buffered_upload_mib: u32,
+    /// Longest pause the server allows before the next frame of a request
+    /// stream, in milliseconds. A call that sends nothing for longer ends with
+    /// DEADLINE_EXCEEDED. Zero is what a server older than this field says.
+    #[prost(uint64, tag="9")]
+    pub idle_timeout_ms: u64,
+    /// Longest the whole upload of a call may take, the options frame included,
+    /// in milliseconds. Past it the call ends with DEADLINE_EXCEEDED, however
+    /// steadily it was sending. Zero is what a server older than this field says.
+    #[prost(uint64, tag="10")]
+    pub upload_timeout_ms: u64,
 }
 /// ResourceKind classifies a manifest entry that is not a spine chapter.
 ///
@@ -693,6 +721,10 @@ pub enum ParseWarningCode {
     /// memory, `href` names the first overlay that was left out, with every one
     /// after it.
     IncompleteStructure = 7,
+    /// A manifest resource was not emitted because it is larger than
+    /// `ParseOptions.max_resource_bytes`. `href` names it, and `message` says
+    /// how large the archive declares it.
+    ResourceTooLarge = 8,
 }
 impl ParseWarningCode {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -709,6 +741,7 @@ impl ParseWarningCode {
             Self::ObfuscatedResource => "PARSE_WARNING_CODE_OBFUSCATED_RESOURCE",
             Self::UnusableEntryName => "PARSE_WARNING_CODE_UNUSABLE_ENTRY_NAME",
             Self::IncompleteStructure => "PARSE_WARNING_CODE_INCOMPLETE_STRUCTURE",
+            Self::ResourceTooLarge => "PARSE_WARNING_CODE_RESOURCE_TOO_LARGE",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -722,6 +755,7 @@ impl ParseWarningCode {
             "PARSE_WARNING_CODE_OBFUSCATED_RESOURCE" => Some(Self::ObfuscatedResource),
             "PARSE_WARNING_CODE_UNUSABLE_ENTRY_NAME" => Some(Self::UnusableEntryName),
             "PARSE_WARNING_CODE_INCOMPLETE_STRUCTURE" => Some(Self::IncompleteStructure),
+            "PARSE_WARNING_CODE_RESOURCE_TOO_LARGE" => Some(Self::ResourceTooLarge),
             _ => None,
         }
     }
@@ -787,10 +821,11 @@ pub mod parse_epub_response {
         /// A lossy structural projection of the events above, not a replacement
         /// for them. It holds the OPF metadata, one `GROUP_LABEL_CHAPTER` group
         /// per spine item in spine order, and one `PictureItem` per emitted image
-        /// resource; it holds no bytes. Chapter XHTML is deliberately not parsed
+        /// resource and per image left out for `ParseOptions.max_resource_bytes`;
+        /// it holds no bytes. Chapter XHTML is deliberately not parsed
         /// here, so the chapter groups arrive empty and the HTML collector's items
         /// merge into them downstream. The exception is a spine item that is
-        /// itself an image, with no XHTML fallback: its group holds its picture.
+        /// itself an image, with no markup fallback: its group holds its picture.
         #[prost(message, tag="5")]
         Document(super::super::super::document::v1::Document),
         /// The book's own table of contents, parsed from its navigation document

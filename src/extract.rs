@@ -50,6 +50,7 @@
 //! item naming a file the spine already sends as a chapter sends nothing.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use tonic::Status;
 
@@ -66,6 +67,9 @@ use crate::upload::Upload;
 use crate::{nav, smil};
 
 mod overlays;
+mod spine;
+
+use self::spine::{Repeats, chapter_source};
 pub use overlays::MAX_CUE_BYTES;
 
 /// Archive path of the container document, fixed by the EPUB specification.
@@ -103,9 +107,18 @@ const MAX_QUOTED_CHARS: usize = 120;
 /// Synchronous on purpose: inflating is CPU-bound, so the caller runs this on
 /// [`tokio::task::spawn_blocking`] and [`Sink`] bridges back to the async
 /// channel. Everything stays in memory; nothing is written anywhere.
+///
+/// The time to the first event is counted from `started`, when the call got its
+/// parse slot: it can wait for a thread after that.
 #[must_use]
-pub fn run(upload: &Upload, limits: &Effective, metrics: &Metrics, sink: &Sink) -> Outcome {
-    let parsed = parse(upload, limits, metrics, sink).map_err(|abort| match abort {
+pub fn run(
+    upload: &Upload,
+    limits: &Effective,
+    metrics: &Metrics,
+    sink: &Sink,
+    started: Instant,
+) -> Outcome {
+    let parsed = parse(upload, limits, metrics, sink, started).map_err(|abort| match abort {
         // What is wrong with the book is no answer to a call that is over.
         Abort::Failed(status) => sink.check().err().unwrap_or(Abort::Failed(status)),
         abort => abort,
@@ -148,8 +161,8 @@ struct Resolved<'a> {
 /// against the total decompression budget and make
 /// `ParseStatus.uncompressed_bytes` a number that answers no question.
 ///
-/// Only bytes the walk will send are held, and the walk takes each back when
-/// it sends it, so nothing in here outlives the walk.
+/// The walk takes each back when it reaches its entry, also one that is over
+/// `ParseOptions.max_resource_bytes`, whose bytes are dropped there.
 #[derive(Default)]
 struct Preread {
     /// Inflated bytes by entry position.
@@ -364,7 +377,13 @@ pub(crate) fn lookup(
 
 /// The whole parse, with every failure as a `?`.
 #[allow(clippy::too_many_lines)] // A pipeline; splitting it would hide the order.
-fn parse(upload: &Upload, limits: &Effective, metrics: &Metrics, sink: &Sink) -> Result<(), Abort> {
+fn parse(
+    upload: &Upload,
+    limits: &Effective,
+    metrics: &Metrics,
+    sink: &Sink,
+    started: Instant,
+) -> Result<(), Abort> {
     let mut archive = archive::open(upload, limits)?;
     let archive::Scan { entries, unusable } = archive::scan(&mut archive)?;
     let index: HashMap<String, usize> = entries
@@ -671,6 +690,7 @@ fn parse(upload: &Upload, limits: &Effective, metrics: &Metrics, sink: &Sink) ->
         },
     };
     sink.emit(pb::parse_epub_response::Event::Info(info))?;
+    metrics.info_emitted(started.elapsed());
 
     // --- Plan the walk -------------------------------------------------------
     //
@@ -886,7 +906,7 @@ fn parse(upload: &Upload, limits: &Effective, metrics: &Metrics, sink: &Sink) ->
             .is_some_and(|(entry, _)| *entry < chapter_entry)
         {
             let (entry, position) = pending.next().expect("peeked");
-            emit_resource(
+            let sent = emit_resource(
                 &mut archive,
                 &entries[entry],
                 &resolved[position],
@@ -895,9 +915,11 @@ fn parse(upload: &Upload, limits: &Effective, metrics: &Metrics, sink: &Sink) ->
                 limits,
                 &mut budget,
                 metrics,
+                &mut warnings,
                 sink,
             )?;
-            emitted += 1;
+            emitted += u32::from(sent);
+            skipped += u32::from(!sent);
         }
 
         // A navigation document in the spine was read ahead to be parsed;
@@ -942,7 +964,7 @@ fn parse(upload: &Upload, limits: &Effective, metrics: &Metrics, sink: &Sink) ->
     }
 
     for (entry, position) in pending {
-        emit_resource(
+        let sent = emit_resource(
             &mut archive,
             &entries[entry],
             &resolved[position],
@@ -951,9 +973,11 @@ fn parse(upload: &Upload, limits: &Effective, metrics: &Metrics, sink: &Sink) ->
             limits,
             &mut budget,
             metrics,
+            &mut warnings,
             sink,
         )?;
-        emitted += 1;
+        emitted += u32::from(sent);
+        skipped += u32::from(!sent);
     }
 
     debug_assert!(
@@ -973,101 +997,6 @@ fn parse(upload: &Upload, limits: &Effective, metrics: &Metrics, sink: &Sink) ->
         warnings_dropped: warnings.dropped,
     }))?;
     Ok(())
-}
-
-/// The archive entries the spine has already claimed as chapters.
-///
-/// Every archive entry goes out at most once, and the spine is the one place
-/// a package can ask for the same entry twice: an itemref repeated, or two
-/// itemrefs whose fallback chains meet in one file. Honouring each repeat
-/// would send the entry once per itemref, and the per-entry ratio rule
-/// cannot see that, so a spine a few hundred bytes long could cost the whole
-/// decompression budget. The first itemref keeps the chapter; the repeats
-/// are counted here and reported on the trailer, once per entry.
-#[derive(Default)]
-struct Repeats {
-    /// Repeat count by archive entry, for every entry the spine named.
-    counts: HashMap<usize, u32>,
-    /// Entries named more than once, in the order their first repeat came.
-    repeated: Vec<usize>,
-}
-
-impl Repeats {
-    /// Claim `entry` for the chapter walk; `false` when the spine already has.
-    fn first_time(&mut self, entry: usize) -> bool {
-        match self.counts.get_mut(&entry) {
-            None => {
-                self.counts.insert(entry, 0);
-                true
-            }
-            Some(count) => {
-                if *count == 0 {
-                    self.repeated.push(entry);
-                }
-                *count = count.saturating_add(1);
-                false
-            }
-        }
-    }
-
-    /// Every entry the spine repeated, with how many times, in order.
-    fn reported(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
-        self.repeated
-            .iter()
-            .map(|entry| (*entry, self.counts[entry]))
-    }
-}
-
-/// Longest manifest fallback chain followed from a spine item.
-///
-/// A chain is a list of manifest ids that a hostile OPF can make as long as
-/// the manifest, or loop; real ones are one or two links long.
-const MAX_FALLBACK_CHAIN: usize = 16;
-
-/// Whether a media type is markup the HTML collector reads as a chapter.
-fn is_markup(media_type: &str) -> bool {
-    let media_type = media_type.trim().to_ascii_lowercase();
-    matches!(
-        media_type.split(';').next().unwrap_or("").trim(),
-        "application/xhtml+xml" | "text/html" | "text/x-oeb1-document"
-    )
-}
-
-/// The manifest item a spine item's chapter is read from.
-///
-/// The spine item itself when it is XHTML or HTML, which every reflowable
-/// EPUB 3 chapter is. Otherwise the first XHTML or HTML item in its
-/// `fallback` chain that the archive holds: the reading the EPUB
-/// specification asks of a reader that cannot use the spine item, and the
-/// right one here, because the chapter is for the HTML collector. A comic or
-/// fixed-layout book whose spine items are images, each falling back to the
-/// XHTML page that shows it, is read through those pages. Failing that, the
-/// first item in the chain the archive holds at all, so an image page with
-/// no fallback is still a chapter. `None` when the chain holds nothing the
-/// archive has.
-fn chapter_source(
-    primary: usize,
-    resolved: &[Resolved<'_>],
-    by_id: &HashMap<&str, usize>,
-) -> Option<usize> {
-    let mut chain = vec![primary];
-    while chain.len() < MAX_FALLBACK_CHAIN {
-        let fallback = resolved[chain[chain.len() - 1]].item.fallback.as_str();
-        if fallback.is_empty() {
-            break;
-        }
-        match by_id.get(fallback) {
-            Some(next) if !chain.contains(next) => chain.push(*next),
-            _ => break,
-        }
-    }
-    let held = |position: &&usize| resolved[**position].entry.is_some();
-    chain
-        .iter()
-        .filter(held)
-        .find(|position| is_markup(&resolved[**position].item.media_type))
-        .or_else(|| chain.iter().find(held))
-        .copied()
 }
 
 /// Where a book's navigation lives, and which dialect it is written in.
@@ -1186,7 +1115,8 @@ fn cover(resolved: &[Resolved<'_>], package: &Package) -> String {
         .unwrap_or_default()
 }
 
-/// Inflate an entry and send it as a `resource` event.
+/// Inflate an entry and send it as a `resource` event, unless it is larger
+/// than the caller can use. False when it was left out.
 ///
 /// `preread` carries bytes already inflated for this entry, if the navigation
 /// or media-overlay pass needed them before the walk reached it. Reusing them
@@ -1201,23 +1131,41 @@ fn emit_resource(
     limits: &Effective,
     budget: &mut Budget,
     metrics: &Metrics,
+    warnings: &mut Warnings,
     sink: &Sink,
-) -> Result<(), Abort> {
+) -> Result<bool, Abort> {
+    let resource = |content| {
+        pb::parse_epub_response::Event::Resource(pb::Resource {
+            href: target.path.clone(),
+            media_type: target.item.media_type.clone(),
+            kind: classify(&target.item.media_type) as i32,
+            content,
+            manifest_id: target.item.id.clone(),
+            properties: target.item.properties.clone(),
+            media_overlay_href: media_overlay_href.to_owned(),
+        })
+    };
+    // What the archive declares is enough to go by: an entry that inflates
+    // past it ends the call.
+    if entry.declared_size > limits.max_resource_bytes {
+        warnings.push(
+            pb::ParseWarningCode::ResourceTooLarge,
+            &target.path,
+            format!(
+                "it is {} bytes, and the call asked for none over {}",
+                entry.declared_size, limits.max_resource_bytes
+            ),
+        );
+        sink.leave_out(&resource(Vec::new()));
+        return Ok(false);
+    }
     let content = match preread {
         Some(bytes) => bytes,
         None => read_at(archive, entry, limits, budget, metrics, sink)?,
     };
-    sink.emit(pb::parse_epub_response::Event::Resource(pb::Resource {
-        href: target.path.clone(),
-        media_type: target.item.media_type.clone(),
-        kind: classify(&target.item.media_type) as i32,
-        content,
-        manifest_id: target.item.id.clone(),
-        properties: target.item.properties.clone(),
-        media_overlay_href: media_overlay_href.to_owned(),
-    }))?;
+    sink.emit(resource(content))?;
     metrics.resource_emitted();
-    Ok(())
+    Ok(true)
 }
 
 /// Inflate one entry, counting what it cost as it is spent, and stopping
