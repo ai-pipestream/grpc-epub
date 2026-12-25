@@ -21,8 +21,8 @@
 //! - one `GROUP_LABEL_CHAPTER` group per spine item, in spine order, **with no
 //!   children**, except that a spine item which is itself an image holds its
 //!   picture;
-//! - one `PictureItem` per emitted image resource, pointing at the bytes
-//!   rather than carrying them.
+//! - one `PictureItem` per image resource, pointing at the bytes rather than
+//!   carrying them, also when the call's size limit left the bytes out.
 //!
 //! The chapter groups are empty on purpose. Chapter XHTML is never parsed
 //! here — that is the HTML collector's job, and this service exists precisely
@@ -87,8 +87,8 @@ pub const SCHEMA_NAME: &str = "docling_document_v2";
 /// so image bytes never go inside it — not even the cover. `epub:` plus the
 /// resolved archive path is a **pointer into this call's own typed stream**:
 /// the `resource` event with that `href` carries the bytes, or the `chapter`
-/// event for a spine item that is itself an image. It is not a registered URI
-/// scheme and nothing dereferences it over a network.
+/// event for a spine item that is itself an image; no event does for an image
+/// over `max_resource_bytes`. Nothing dereferences it over a network.
 pub const URI_SCHEME: &str = "epub:";
 
 /// JSON Pointer of the body group, the parent of everything this fold makes.

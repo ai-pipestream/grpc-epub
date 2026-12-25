@@ -298,7 +298,7 @@ impl pb::epub_parse_service_server::EpubParseService for EpubGrpc {
 
         let handle = tokio::task::spawn_blocking(move || {
             let sink = Sink::new(tx, stall, fold).with_deadline(deadline.at());
-            extract::run(&upload, &effective, &metrics, &sink)
+            extract::run(&upload, &effective, &metrics, &sink, started)
         });
 
         let metrics = Arc::clone(&self.metrics);

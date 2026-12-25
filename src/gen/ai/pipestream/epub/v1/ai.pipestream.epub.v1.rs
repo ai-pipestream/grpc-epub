@@ -110,9 +110,9 @@ pub struct ParseOptions {
     /// this its bytes are inflated, charged to `max_uncompressed_mib` and sent
     /// first.
     ///
-    /// Chapters are not affected, nor is an image that is a spine item without an
-    /// XHTML fallback. With one, the image is a resource like any other.
-    /// Neither is reading the navigation document and the media overlays for
+    /// Chapters are not affected, nor is an image that is a spine item and its own
+    /// chapter. One that is read through an XHTML or HTML fallback, see
+    /// `Chapter.primary_href`, is a resource like any other. Neither is reading the navigation document and the media overlays for
     /// their events.
     #[prost(uint64, tag="11")]
     pub max_resource_bytes: u64,
@@ -330,8 +330,8 @@ pub struct Chapter {
     /// then describe the fallback, `idref` still names the spine item, and the
     /// spine item's own bytes go out as an ordinary `resource` event when the
     /// include options select its kind and `ParseOptions.max_resource_bytes`
-    /// allows its size, so the fallback's references to it resolve. A spine item with no such fallback is the chapter itself,
-    /// whatever its media type.
+    /// allows its size, so the fallback's references to it resolve. A spine item
+    /// with no such fallback is the chapter itself, whatever its media type.
     #[prost(string, tag="9")]
     pub primary_href: ::prost::alloc::string::String,
 }
@@ -824,7 +824,7 @@ pub mod parse_epub_response {
         /// it holds no bytes. Chapter XHTML is deliberately not parsed
         /// here, so the chapter groups arrive empty and the HTML collector's items
         /// merge into them downstream. The exception is a spine item that is
-        /// itself an image, with no XHTML fallback: its group holds its picture.
+        /// itself an image, with no XHTML or HTML fallback: its group holds its picture.
         #[prost(message, tag="5")]
         Document(super::super::super::document::v1::Document),
         /// The book's own table of contents, parsed from its navigation document
