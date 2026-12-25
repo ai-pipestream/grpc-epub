@@ -9,6 +9,8 @@
 
 mod common;
 
+use std::time::Duration;
+
 use grpc_epub::proto::v1 as pb;
 
 #[tokio::test]
@@ -507,7 +509,12 @@ async fn a_percent_encoded_href_finds_its_entry() {
 
 #[tokio::test]
 async fn get_service_info_reports_the_limits_in_force() {
-    let harness = common::start().await;
+    let harness = common::start_service(
+        grpc_epub::EpubGrpc::new(grpc_epub::Limits::default())
+            .with_idle_timeout(Duration::from_millis(7_500))
+            .with_upload_timeout(Duration::from_secs(90)),
+    )
+    .await;
     let mut client = harness.client.clone();
     let info = client
         .get_service_info(pb::GetServiceInfoRequest {})
@@ -539,6 +546,9 @@ async fn get_service_info_reports_the_limits_in_force() {
         grpc_epub::limits::DEFAULT_MAX_BUFFERED_UPLOAD_MIB,
         "the process-wide upload budget is advertised with the other limits"
     );
+
+    assert_eq!(limits.idle_timeout_ms, 7_500);
+    assert_eq!(limits.upload_timeout_ms, 90_000);
 
     let ui = info.ui.expect("ui advertisement is always reported");
     assert_eq!(ui.title, "EPUB");

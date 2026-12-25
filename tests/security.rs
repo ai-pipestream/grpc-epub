@@ -792,6 +792,7 @@ async fn the_process_holds_no_more_upload_than_its_budget() {
         "the refusal should say it is the process-wide budget, not this call's cap: {}",
         status.message()
     );
+    assert_eq!(harness.metrics.snapshot().uploads_rejected_budget, 1);
 
     for frame in rest {
         tx.send(chunk_frame(&frame)).await.expect("frame");
@@ -827,6 +828,7 @@ async fn an_idle_upload_gives_its_budget_back() {
         .expect("task")
         .expect_err("an idle call is ended");
     assert_eq!(status.code(), Code::DeadlineExceeded, "{status:?}");
+    assert_eq!(harness.metrics.snapshot().uploads_timed_out, 1);
     drop(tx);
 
     let events = harness
@@ -881,6 +883,9 @@ async fn a_trickled_upload_gives_its_budget_back() {
         status.message()
     );
     trickle.abort();
+    let counted = harness.metrics.snapshot();
+    assert_eq!(counted.uploads_timed_out, 1);
+    assert_eq!(counted.uploads_rejected_budget, 0);
 
     let events = harness
         .parse(&padded_book(3 * MIB), pb::ParseOptions::default())
@@ -950,9 +955,22 @@ async fn an_upload_is_read_while_its_call_waits_for_a_slot() {
         .expect("producer");
     assert_eq!(taken.load(Ordering::Relaxed), total);
     assert!(!second.is_finished(), "the second call has no slot yet");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while harness.metrics.snapshot().slot_waits == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the second call is counted while it waits");
+    tokio::time::sleep(Duration::from_millis(20)).await;
 
     // Drain the first call; its slot passes to the second.
     while first.message().await.expect("no error").is_some() {}
     let events = second.await.expect("task").expect("the second call parses");
     assert_eq!(common::status(&events).chapters_emitted, 1);
+    let counted = harness.metrics.snapshot();
+    assert_eq!(counted.slot_waits, 1, "the first call did not wait");
+    assert!(counted.slot_wait_ms_total >= 20, "{counted:?}");
+    // The first parse held the slot for at least as long as that.
+    assert!(counted.parse_ms_total >= 20, "{counted:?}");
 }
