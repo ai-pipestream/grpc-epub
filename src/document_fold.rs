@@ -124,8 +124,6 @@ pub struct DocumentFold {
     /// `EpubInfo.cover_href`, remembered so the matching picture can be
     /// flagged when its resource event arrives later in the stream.
     cover_href: String,
-    /// Hash of the archive bytes, set before the first event.
-    source_hash: u64,
     /// Chapter group `self_ref` by resolved href, so an outline entry can
     /// point at the group it names.
     ///
@@ -148,16 +146,17 @@ impl DocumentFold {
             document: skeleton(),
             version: version.into(),
             cover_href: String::new(),
-            source_hash: 0,
             chapter_refs: HashMap::new(),
             outline: Vec::new(),
             overlays: Vec::new(),
         }
     }
 
-    /// Record the archive's integrity key, before the first event.
+    /// Record the archive's integrity key, any time after `info`.
     pub const fn set_source_hash(&mut self, hash: u64) {
-        self.source_hash = hash;
+        if let Some(origin) = self.document.origin.as_mut() {
+            origin.binary_hash = hash;
+        }
     }
 
     /// A fold attributed to the running build, which is what the server uses.
@@ -344,7 +343,7 @@ impl DocumentFold {
             // and `uri` unset: this service is handed bytes on a gRPC stream
             // and is never told what the file was called.
             mimetype: EPUB_MIMETYPE.to_owned(),
-            binary_hash: self.source_hash,
+            binary_hash: 0,
             filename: String::new(),
             uri: None,
             // Retrieval provenance belongs to a crawler; this service is
@@ -2257,10 +2256,10 @@ mod tests {
     #[test]
     fn the_origin_carries_the_archive_hash_rather_than_a_zero() {
         let mut fold = DocumentFold::new("0.1.0");
-        fold.set_source_hash(0xfeed);
         for event in &default_book() {
             fold.consume(event);
         }
+        fold.set_source_hash(0xfeed);
         let origin = fold.take().origin.expect("an origin");
         assert_eq!(origin.binary_hash, 0xfeed);
     }

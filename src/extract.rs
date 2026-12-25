@@ -362,8 +362,6 @@ pub(crate) fn lookup(
 /// The whole parse, with every failure as a `?`.
 #[allow(clippy::too_many_lines)] // A pipeline; splitting it would hide the order.
 fn parse(upload: &Upload, limits: &Effective, metrics: &Metrics, sink: &Sink) -> Result<(), Abort> {
-    sink.set_source_hash(upload.source_hash());
-
     let mut archive = archive::open(upload, limits)?;
     let archive::Scan { entries, unusable } = archive::scan(&mut archive)?;
     let index: HashMap<String, usize> = entries
@@ -1008,6 +1006,7 @@ fn parse(upload: &Upload, limits: &Effective, metrics: &Metrics, sink: &Sink) ->
     );
 
     // --- status --------------------------------------------------------------
+    sink.set_source_hash(|| upload.source_hash());
     sink.emit(pb::parse_epub_response::Event::Status(pb::ParseStatus {
         chapters_emitted: chapters,
         resources_emitted: emitted,

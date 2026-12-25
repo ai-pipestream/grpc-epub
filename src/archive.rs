@@ -128,6 +128,29 @@ pub fn zip_status(error: &ZipError) -> Status {
     }
 }
 
+/// Refuse an upload, whole or still arriving, that holds the signatures of
+/// more directory records than the call allows entries.
+///
+/// `ZipArchive::new` parses every record the central directory declares, and
+/// allocates for each, before anyone can ask it how many there are: a 256 MiB
+/// upload of forged ZIP64 records costs it gigabytes. Each record it parses
+/// starts with this signature, so the number of signatures in the upload
+/// bounds what it will build. A conforming archive holds one per entry, plus
+/// whatever its stored payloads happen to contain.
+///
+/// # Errors
+///
+/// `RESOURCE_EXHAUSTED` when there are more.
+pub fn check_records(upload: &Upload, limits: &Effective) -> Result<(), Status> {
+    if upload.records() <= limits.max_entries as usize {
+        return Ok(());
+    }
+    Err(Status::resource_exhausted(format!(
+        "the archive holds more central directory records than the {} entries allowed",
+        limits.max_entries
+    )))
+}
+
 /// Open an in-memory archive.
 ///
 /// # Errors
@@ -143,20 +166,7 @@ pub fn open<'a>(upload: &'a Upload, limits: &Effective) -> Result<MemoryArchive<
         ));
     }
 
-    // `ZipArchive::new` parses every record the central directory declares,
-    // and allocates for each, before the count below can be checked: a
-    // 256 MiB upload of forged ZIP64 records costs it gigabytes. Each record
-    // it parses starts with this signature, so the number of signatures in
-    // the upload bounds what it will build. A conforming archive holds one per
-    // entry, plus whatever its stored payloads happen to contain.
-    let records = upload.records();
-    if records > limits.max_entries as usize {
-        return Err(Status::resource_exhausted(format!(
-            "the archive holds {records} central directory records, over the {} entries allowed",
-            limits.max_entries
-        )));
-    }
-
+    check_records(upload, limits)?;
     let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|e| zip_status(&e))?;
 
     let entries = u32::try_from(archive.len()).unwrap_or(u32::MAX);
@@ -568,8 +578,8 @@ mod tests {
             "the forgery is a readable archive, so only the count stops it"
         );
 
-        let status = open(&Upload::whole(&forged, false), &Effective::default())
-            .expect_err("over the entry cap");
+        let status =
+            open(&Upload::whole(&forged), &Effective::default()).expect_err("over the entry cap");
         assert_eq!(status.code(), tonic::Code::ResourceExhausted);
         assert!(
             status.message().contains("central directory records"),
@@ -581,14 +591,14 @@ mod tests {
     #[test]
     fn opening_empty_bytes_is_a_caller_error() {
         let status =
-            open(&Upload::new(false), &Effective::default()).expect_err("no archive in zero bytes");
+            open(&Upload::default(), &Effective::default()).expect_err("no archive in zero bytes");
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
     }
 
     #[test]
     fn opening_junk_is_a_caller_error() {
         let status = open(
-            &Upload::whole(b"this is not a zip file at all", false),
+            &Upload::whole(b"this is not a zip file at all"),
             &Effective::default(),
         )
         .expect_err("not a zip");

@@ -333,7 +333,7 @@ network on the parse path.
 | `proto/ai/pipestream/epub/v1/` | the wire contract; `buf lint` is the gate |
 | `proto/ai/pipestream/document/v1/` | the Document schema, vendored byte-identical from gRParse; never edited here |
 | `src/gen/` | `buf generate` output plus the reflection descriptor; never hand-edited |
-| `src/upload.rs` | the upload in memory, with its record count and its hash kept while the chunks arrive |
+| `src/upload.rs` | the upload in memory: its record count, kept while the chunks arrive, and its hash |
 | `src/archive.rs` | ZIP opening, the entry scan, and the zip-bomb budget |
 | `src/datetime.rs` | W3CDTF dates read as instants, for the schema's typed date fields |
 | `src/opf.rs` | `container.xml` and OPF parsing, the metadata refinement model, and the entity policy |

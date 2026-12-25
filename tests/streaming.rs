@@ -81,7 +81,7 @@ async fn the_stream_is_not_a_batch() {
     let parser = tokio::task::spawn_blocking(move || {
         let sink = Sink::new(tx, Duration::from_secs(10), None);
         extract::run(
-            &Upload::whole(&archive, false),
+            &Upload::whole(&archive),
             &Effective::default(),
             &counters,
             &sink,
@@ -285,7 +285,7 @@ async fn a_reader_that_stalls_past_the_window_is_not_reported_as_gone() {
     let parser = tokio::task::spawn_blocking(move || {
         let sink = Sink::new(tx, Duration::from_millis(100), None);
         extract::run(
-            &Upload::whole(&archive, false),
+            &Upload::whole(&archive),
             &Effective::default(),
             &metrics,
             &sink,
@@ -316,7 +316,7 @@ async fn a_reader_that_hangs_up_is_reported_as_gone() {
     let outcome = tokio::task::spawn_blocking(move || {
         let sink = Sink::new(tx, Duration::from_secs(10), None);
         extract::run(
-            &Upload::whole(&archive, false),
+            &Upload::whole(&archive),
             &Effective::default(),
             &metrics,
             &sink,

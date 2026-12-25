@@ -169,3 +169,32 @@ async fn a_package_document_over_the_cap_is_never_inflated() {
     let inflated = harness.metrics.snapshot().bytes_inflated - before;
     assert!(inflated < 10_000, "{inflated} bytes were inflated");
 }
+
+/// A forged directory is refused as soon as it holds too much, while its
+/// client goes on sending.
+#[tokio::test]
+async fn too_many_directory_records_end_the_upload() {
+    let harness = common::start().await;
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let forged = b"PK\x01\x02".repeat(DEFAULT_MAX_ENTRIES as usize + 1);
+    for frame in [
+        pb::parse_epub_request::Frame::Options(pb::ParseOptions::default()),
+        pb::parse_epub_request::Frame::Chunk(forged.clone()),
+    ] {
+        tx.send(pb::ParseEpubRequest { frame: Some(frame) })
+            .await
+            .expect("room");
+    }
+    let mut client = harness.client.clone();
+    let call = client.parse_epub(tokio_stream::wrappers::ReceiverStream::new(rx));
+    let status = tokio::time::timeout(std::time::Duration::from_secs(20), call)
+        .await
+        .expect("the server waited for the end of the upload")
+        .expect_err("over the entry cap");
+    assert_eq!(status.code(), Code::ResourceExhausted, "{status:?}");
+    assert_eq!(
+        harness.metrics.snapshot().bytes_uploaded,
+        forged.len() as u64
+    );
+    drop(tx);
+}

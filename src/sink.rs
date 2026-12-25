@@ -128,10 +128,11 @@ impl Sink {
     ///
     /// The hash is a fact about the upload rather than about any event, so it
     /// reaches the fold here rather than riding on one. Called before the
-    /// first event; an upload has a hash when its call has a fold.
-    pub fn set_source_hash(&self, hash: Option<u64>) {
-        if let (Some(fold), Some(hash)) = (self.fold.as_ref(), hash) {
-            fold.borrow_mut().set_source_hash(hash);
+    /// trailer, which completes the Document; with no fold `hash` is not
+    /// asked.
+    pub fn set_source_hash(&self, hash: impl FnOnce() -> u64) {
+        if let Some(fold) = self.fold.as_ref() {
+            fold.borrow_mut().set_source_hash(hash());
         }
     }
 
