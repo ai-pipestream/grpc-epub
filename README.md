@@ -369,6 +369,7 @@ network on the parse path.
 | `src/encryption.rs` | `encryption.xml`: which entries are font-obfuscated, and which books are DRM'd |
 | `src/nav.rs` | the EPUB 3 navigation document and the EPUB 2 NCX |
 | `src/smil.rs` | media-overlay cues and SMIL clock values |
+| `src/extract/spine.rs` | which entry a spine item's chapter is read from, and the repeats |
 | `src/extract/overlays.rs` | the overlay pass: each overlay read once, the cap on a book's cues |
 | `src/href.rs` | path normalization and the traversal policy |
 | `src/extract.rs` | the parse driver and the emission order |
