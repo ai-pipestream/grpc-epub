@@ -122,7 +122,7 @@ fn an_entry_stops_inflating_once_the_client_has_gone() {
     drop(rx);
     let sink = Sink::new(tx, PATIENCE, None);
     let outcome = extract::run(
-        &Upload::whole(&book_with_a_large_first_entry(), false),
+        &Upload::whole(&book_with_a_large_first_entry()),
         &Effective::default(),
         &metrics,
         &sink,
@@ -138,7 +138,7 @@ fn an_entry_stops_inflating_once_the_client_has_gone() {
 fn a_broken_book_is_no_answer_after_the_call_has_ended() {
     let metrics = Metrics::new();
     let broken =
-        |sink: &Sink| extract::run(&Upload::new(false), &Effective::default(), &metrics, sink);
+        |sink: &Sink| extract::run(&Upload::default(), &Effective::default(), &metrics, sink);
     let (tx, rx) = mpsc::channel(1);
     let sink = Sink::new(tx, PATIENCE, None);
     let outcome = broken(&sink);
@@ -164,7 +164,7 @@ fn an_entry_stops_inflating_once_the_deadline_has_passed() {
     let (tx, _rx) = mpsc::channel(1);
     let sink = Sink::new(tx, PATIENCE, None).with_deadline(Some(Instant::now()));
     let outcome = extract::run(
-        &Upload::whole(&book_with_a_large_first_entry(), false),
+        &Upload::whole(&book_with_a_large_first_entry()),
         &Effective::default(),
         &metrics,
         &sink,
@@ -190,7 +190,7 @@ fn small_book_with_a_large_first_entry() -> (Upload, Effective) {
         max_compression_ratio: u32::MAX,
         ..Effective::default()
     };
-    (Upload::whole(&book, false), limits)
+    (Upload::whole(&book), limits)
 }
 
 /// Runs parses of a large entry until one ended while the entry was
@@ -302,7 +302,7 @@ fn a_shared_overlay_stops_being_parsed_at_the_deadline() {
     };
     let start = Instant::now();
     let sink = Sink::new(tx, PATIENCE, None).with_deadline(Some(start + Duration::from_secs(1)));
-    let outcome = extract::run(&Upload::whole(&book, false), &limits, &metrics, &sink);
+    let outcome = extract::run(&Upload::whole(&book), &limits, &metrics, &sink);
     let took = start.elapsed();
     let Outcome::Failed(status) = outcome else {
         panic!("the deadline passed, got {outcome:?}");

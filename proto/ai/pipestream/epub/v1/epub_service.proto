@@ -53,9 +53,11 @@ service EpubParseService {
   // failed stream ends with a gRPC status and no `status` event:
   //
   //   RESOURCE_EXHAUSTED  the upload, entry count, total decompressed size or
-  //                       an entry's compression ratio exceeded its cap, or
-  //                       the upload would take the server past the upload
-  //                       bytes it holds across every call
+  //                       an entry's compression ratio exceeded its cap, the
+  //                       package documents are larger or list more than a
+  //                       book may (see the README), or the upload would
+  //                       take the server past the upload bytes it holds
+  //                       across every call
   //                       (ServerLimits.max_buffered_upload_mib)
   //   INVALID_ARGUMENT    not a ZIP, truncated, or an EPUB whose
   //                       container.xml, OPF or spine is missing or unusable,

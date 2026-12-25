@@ -45,6 +45,7 @@ use tonic::transport::Server;
 use tonic::{Request, Response, Status, Streaming};
 use tower_layer::{Identity, Stack};
 
+use crate::archive;
 use crate::deadline::{CallDeadline, note_arrival};
 use crate::extract::{self, Outcome, Sink};
 use crate::limits::{Effective, Limits};
@@ -343,7 +344,9 @@ impl pb::epub_parse_service_server::EpubParseService for EpubGrpc {
             drop(share);
             // Freed first: a stalled client may never make room for the
             // status, and the slot and the budget must not wait on it.
-            cutter.see_out(supervisor, status, deadline.at()).await;
+            cutter
+                .see_out(supervisor, status, deadline.at(), stall)
+                .await;
         });
 
         Ok(Response::new(stream))
@@ -407,7 +410,7 @@ impl EpubGrpc {
     ) -> Result<(Upload, Option<OwnedSemaphorePermit>), Status> {
         let max_document_bytes = effective.max_document_bytes;
         let cap = usize::try_from(max_document_bytes).unwrap_or(usize::MAX);
-        let mut upload = Upload::new(effective.emit_document);
+        let mut upload = Upload::default();
         let mut held: Option<OwnedSemaphorePermit> = None;
         while let Some(request) = clock.next_frame(inbound).await? {
             let chunk = match request.frame {
@@ -451,6 +454,10 @@ impl EpubGrpc {
                 upload.grow_to(target);
             }
             upload.push(&chunk);
+            if let Err(status) = archive::check_records(&upload, effective) {
+                self.metrics.uploaded(upload.bytes().len() as u64);
+                return Err(status);
+            }
         }
         self.metrics.uploaded(upload.bytes().len() as u64);
         // tonic reports a request its client cancelled as one that ended. The

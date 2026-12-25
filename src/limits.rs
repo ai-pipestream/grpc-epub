@@ -307,6 +307,17 @@ pub struct Effective {
     pub parse_media_overlays: bool,
 }
 
+impl Effective {
+    /// Most manifest items, and most spine items, the package document may
+    /// list: twice the entries the archive may have, for the remote files and
+    /// the missing ones it may name as well. A caller who lowers
+    /// `max_entries` does not lower this one below the default's.
+    #[must_use]
+    pub fn max_package_items(&self) -> usize {
+        2 * self.max_entries.max(DEFAULT_MAX_ENTRIES) as usize
+    }
+}
+
 impl Default for Effective {
     fn default() -> Self {
         Limits::default().resolve(&pb::ParseOptions::default())
