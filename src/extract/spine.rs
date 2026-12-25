@@ -66,8 +66,8 @@ fn is_markup(media_type: &str) -> bool {
 
 /// The manifest item a spine item's chapter is read from.
 ///
-/// The spine item itself when it is XHTML or HTML, which every reflowable
-/// EPUB 3 chapter is. Otherwise the first XHTML or HTML item in its
+/// The spine item itself when it is markup ([`is_markup`]), which every
+/// reflowable EPUB 3 chapter is. Otherwise the first markup item in its
 /// `fallback` chain that the archive holds: the reading the EPUB
 /// specification asks of a reader that cannot use the spine item, and the
 /// right one here, because the chapter is for the HTML collector. A comic or

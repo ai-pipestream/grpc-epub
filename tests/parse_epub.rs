@@ -555,34 +555,42 @@ async fn a_comic_reads_its_image_pages_through_their_fallbacks() {
     assert!(status.warnings.is_empty(), "{:?}", status.warnings);
 }
 
-/// An HTML page stands in for an image page as well as an XHTML one does, so the
-/// image is a resource, which the caller's size can leave out.
+/// Every markup type stands in for an image page, so the image is a resource,
+/// which the caller's size can leave out.
 #[tokio::test]
-async fn an_image_page_with_an_html_fallback_is_a_resource() {
+async fn an_image_page_with_a_markup_fallback_is_a_resource() {
     let harness = common::start().await;
-    let manifest = "    <item id=\"p1\" href=\"images/p1.jpg\" media-type=\"image/jpeg\" \
-                    fallback=\"page\"/>\n    \
-                    <item id=\"page\" href=\"pages/p1.xhtml\" media-type=\"text/html\"/>\n";
-    let archive = common::shell()
-        .add(
-            common::OPF_PATH,
-            common::package(manifest, "    <itemref idref=\"p1\"/>\n"),
-        )
-        .add(common::PAGE1_IMAGE, common::PAGE1_BYTES)
-        .add(common::PAGE1, common::page_xhtml("p1.jpg"))
-        .build();
-    for (max_resource_bytes, sent) in [(0, 1), (1, 0)] {
-        let options = pb::ParseOptions {
-            max_resource_bytes,
-            ..Default::default()
-        };
-        let events = harness.parse(&archive, options).await.expect("parses");
-        let chapters = common::chapters(&events);
-        assert_eq!(chapters.len(), 1);
-        assert_eq!(chapters[0].media_type, "text/html");
-        assert_eq!(chapters[0].primary_href, common::PAGE1_IMAGE);
-        assert_eq!(common::resources(&events).len(), sent);
-        assert_eq!(common::status(&events).resources_skipped, 1 - sent as u32);
+    for markup in ["application/xhtml+xml", "text/html", "text/x-oeb1-document"] {
+        let manifest = format!(
+            "    <item id=\"p1\" href=\"images/p1.jpg\" media-type=\"image/jpeg\" \
+             fallback=\"page\"/>\n    \
+             <item id=\"page\" href=\"pages/p1.xhtml\" media-type=\"{markup}\"/>\n"
+        );
+        let archive = common::shell()
+            .add(
+                common::OPF_PATH,
+                common::package(&manifest, "    <itemref idref=\"p1\"/>\n"),
+            )
+            .add(common::PAGE1_IMAGE, common::PAGE1_BYTES)
+            .add(common::PAGE1, common::page_xhtml("p1.jpg"))
+            .build();
+        for (max_resource_bytes, sent) in [(0, 1), (1, 0)] {
+            let options = pb::ParseOptions {
+                max_resource_bytes,
+                ..Default::default()
+            };
+            let events = harness.parse(&archive, options).await.expect("parses");
+            let chapters = common::chapters(&events);
+            assert_eq!(chapters.len(), 1, "{markup}");
+            assert_eq!(chapters[0].media_type, markup);
+            assert_eq!(chapters[0].primary_href, common::PAGE1_IMAGE, "{markup}");
+            assert_eq!(common::resources(&events).len(), sent, "{markup}");
+            assert_eq!(
+                common::status(&events).resources_skipped,
+                1 - sent as u32,
+                "{markup}"
+            );
+        }
     }
 }
 

@@ -145,7 +145,7 @@ emitted with no children on purpose: they are the sockets the HTML collector's
 items merge into downstream, and an empty-children group is valid output (the
 fold's integrity checker accepts it). Reimplementing HTML in the EPUB packager
 is the thing this service exists not to do. The one exception has no XHTML to
-reimplement: a spine item that is itself an image, with no XHTML fallback (a
+reimplement: a spine item that is itself an image, with no markup fallback (a
 comic page), is its chapter's whole content, so its group holds its picture.
 
 **Non-image resources.** Stylesheets, fonts, audio, video, nav documents, SMIL:
@@ -293,8 +293,8 @@ named identically or only normalizing alike, fail the call with
 spine item be any media type as long as its manifest `fallback` chain reaches
 a content document, which is how comics and fixed-layout books put image pages
 in the spine. Emitting the image as the chapter left the HTML collector
-nothing to read. The chapter is now the first XHTML or HTML item in the chain
-that the archive holds, with `Chapter.primary_href` naming the spine item it
+nothing to read. The chapter is now the first markup item (XHTML, HTML or
+OEB 1.0) in the chain that the archive holds, with `Chapter.primary_href` naming the spine item it
 stands in for, and the spine item's own bytes go out as an ordinary resource,
 so the page's `<img>` resolves like any other. A spine item with no such
 fallback is still its own chapter, whatever its type.
