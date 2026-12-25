@@ -343,7 +343,9 @@ impl pb::epub_parse_service_server::EpubParseService for EpubGrpc {
             drop(share);
             // Freed first: a stalled client may never make room for the
             // status, and the slot and the budget must not wait on it.
-            cutter.see_out(supervisor, status, deadline.at()).await;
+            cutter
+                .see_out(supervisor, status, deadline.at(), stall)
+                .await;
         });
 
         Ok(Response::new(stream))
